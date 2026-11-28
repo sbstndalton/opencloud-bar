@@ -4,7 +4,7 @@ All notable changes to OpenCloud Bar. The format follows [Keep a Changelog](http
 
 The release workflow copies the section for a tag into that tag's GitHub release, so every version heading must stay in the form `## [X.Y.Z] - date`.
 
-## [2.7.1] - 2026-11-18
+## [2.7.1] - 2026-11-28
 
 ### Fixed
 - **macOS:** the app no longer force-unmounts whatever disk is mounted at the drive location. Only its own drive (`opencloud.localhost:/`) is cleared; if something else is there, it says so instead.
