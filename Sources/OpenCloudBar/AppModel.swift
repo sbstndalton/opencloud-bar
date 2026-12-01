@@ -789,6 +789,8 @@ final class AppModel: ObservableObject {
                 if let reason = needsRepairReason(f) {
                     if FileManager.default.fileExists(atPath: stateFile(f, ".drift-parked").path) {
                         _ = await syncFolder(f, mode: .driftRetry)
+                    } else if Pending.isExcludesReason(reason), excludesRecoverDue(f) {
+                        _ = await syncFolder(f, mode: .excludesRecover)
                     } else {
                         status[f.key]?.state = .needsRepair(reason)
                     }
@@ -866,7 +868,15 @@ final class AppModel: ObservableObject {
     }
 
     /// driftRetry: a folder parked after drift tries a plain sync (no merge).
-    enum SyncMode { case normal, repair, allowBigDeletion, driftRetry }
+    /// excludesRecover: a folder parked because its excludes changed merges if no deletion
+    /// would come back (Pending.swift).
+    enum SyncMode { case normal, repair, allowBigDeletion, driftRetry, excludesRecover }
+
+    /// Deletions a merge would undo: what the last check found per folder, the Repairs that keep
+    /// them deleted, and when each folder parked after an excludes change was last checked.
+    private var delSeen: [String: PendingDeletions] = [:]
+    private var repairKeep: [String: Bool] = [:]
+    private var exclTried: [String: Date] = [:]
 
     /// One kept folder's paths for a run.
     private struct FolderRun {
@@ -901,7 +911,7 @@ final class AppModel: ObservableObject {
             transferRun[f.key] = nil
         }
         let fm = FileManager.default
-        let parkedReason = mode == .driftRetry ? needsRepairReason(f) : nil
+        let parkedReason = mode == .driftRetry || mode == .excludesRecover ? needsRepairReason(f) : nil
         status[f.key]?.state = .syncing
         let marker = stateFile(f, ".initialised")
         let initialised = fm.fileExists(atPath: marker.path)
@@ -910,6 +920,10 @@ final class AppModel: ObservableObject {
         if mode == .normal, let reason = needsRepairReason(f) {
             status[f.key]?.state = .needsRepair(reason); return false
         }
+        if mode == .excludesRecover, !initialised || !Pending.isExcludesReason(parkedReason ?? "") {
+            status[f.key]?.state = parkedReason.map { .needsRepair($0) } ?? .idle
+            return false
+        }
         if mode == .driftRetry, !initialised || parkedReason == nil {
             try? fm.removeItem(at: stateFile(f, ".drift-parked"))
             status[f.key]?.state = parkedReason.map { .needsRepair($0) } ?? .idle
@@ -917,7 +931,7 @@ final class AppModel: ObservableObject {
         }
         /// A parked folder keeps waiting for Repair whatever stopped this try.
         func stillParked() -> Bool {
-            if mode == .driftRetry, let r = parkedReason { status[f.key]?.state = .needsRepair(r) }
+            if mode == .driftRetry || mode == .excludesRecover, let r = parkedReason { status[f.key]?.state = .needsRepair(r) }
             return false
         }
         guard fm.fileExists(atPath: config.localRootURL.path) || !initialised else {
@@ -944,8 +958,8 @@ final class AppModel: ObservableObject {
         if !fm.fileExists(atPath: serverFile.path) {
             try? config.serverIdentity(for: f).write(to: serverFile, atomically: true, encoding: .utf8)
         }
-        let filters = stateFile(f, "").deletingLastPathComponent().appendingPathComponent("filters-\(f.stateName).txt")
-        let filterText = (f.extraFilters + config.commonFilters + [Backups.filter]).joined(separator: "\n") + "\n"
+        let filters = filtersURL(f)
+        let filterText = filterText(f)
         // only rewrite when changed: bisync insists on a resync after a filters change
         if let old = try? String(contentsOf: filters, encoding: .utf8), old != filterText,
            Backups.onlyAppFilterChanged(old, filterText) {
@@ -974,6 +988,17 @@ final class AppModel: ObservableObject {
         }
         if (try? String(contentsOf: filters, encoding: .utf8)) != filterText {
             try? filterText.write(to: filters, atomically: true, encoding: .utf8)
+        }
+        if mode == .excludesRecover, let reason = parkedReason {
+            return await recoverExcludes(run, reason)
+        }
+        if mode == .repair, repairKeep.removeValue(forKey: f.key) == true {
+            // The user chose to keep the deletions found before: carry them across first, so the
+            // merge doesn't bring them back. If that can't be done, nothing is merged.
+            do { try await keepDeletions(run) } catch {
+                markNeedsRepair(f, "couldn't keep the deleted files deleted (\(error.localizedDescription)); choose Repair again")
+                return false
+            }
         }
 
         if first {
@@ -1504,9 +1529,39 @@ final class AppModel: ObservableObject {
         let changed = needsRepairReason(f) == "server or account settings changed"
             ? " This folder last synced with a different server or account: its files on this Mac will be uploaded to the one you're signed in to now. If that's not what you want, use Stop Keeping instead."
             : ""
-        guard confirm("Repair “\(f.displayName)”?",
-                      "This merges this Mac's copy with OpenCloud. For each file the newer copy wins; the older copy is kept in the backups (\(Backups.folderName) in OpenCloud, and in the app's backups folder on this Mac for 30 days). Files deleted since the last good sync will come back.\(changed)",
-                      button: "Repair") else { return }
+        let intro = "This merges this Mac's copy with OpenCloud. For each file the newer copy wins; the older copy is kept in the backups (\(Backups.folderName) in OpenCloud, and in the app's backups folder on this Mac for 30 days)."
+        Task {
+            // What a merge would bring back: files deleted on one side since the last good sync.
+            lastMessage = "Checking “\(f.displayName)” for deleted files…"
+            var found: PendingDeletions?
+            var why = ""
+            do { found = try await checkDeletions(f) } catch { why = error.localizedDescription }
+            lastMessage = ""
+            var keep = false
+            if let p = found, p.count > 0 {
+                let a = NSAlert()
+                a.messageText = "Repair “\(f.displayName)”?"
+                a.informativeText = "\(intro)\n\n\(p.text). Keep them deleted? Their other copies are moved to the backups first, then the folder is merged.\(changed)"
+                a.alertStyle = .warning
+                a.addButton(withTitle: "Keep Them Deleted")
+                a.addButton(withTitle: "Let Them Come Back")
+                a.addButton(withTitle: "Cancel")
+                NSApp.activate(ignoringOtherApps: true)
+                switch a.runModal() {
+                case .alertFirstButtonReturn: keep = true
+                case .alertSecondButtonReturn: keep = false
+                default: return
+                }
+            } else {
+                let note = found != nil ? "No deleted files will come back."
+                    : "Couldn't check for deleted files (\(why)): files deleted since the last good sync may come back."
+                guard confirm("Repair “\(f.displayName)”?", "\(intro) \(note)\(changed)", button: "Repair") else { return }
+            }
+            startRepair(f, keepDeleted: keep)
+        }
+    }
+
+    private func startRepair(_ f: KeptFolder, keepDeleted: Bool) {
         _ = exclusive { [weak self] in
             guard let self else { return }
             // It may have waited for a sync: look the folder up again, and repair only if it still needs it.
@@ -1522,8 +1577,90 @@ final class AppModel: ObservableObject {
             // A repair the user chose also resets the daily automatic-merge allowance.
             try? FileManager.default.removeItem(at: self.stateFile(cur, ".auto-merge"))
             try? FileManager.default.removeItem(at: self.stateFile(cur, ".drift-parked"))
+            self.repairKeep[cur.key] = keepDeleted
             await self.syncFolder(cur, mode: .repair)
         }
+    }
+
+    // MARK: - Deletions a merge would undo (Pending.swift)
+
+    private func filtersURL(_ f: KeptFolder) -> URL {
+        config.stateURL.appendingPathComponent("filters-\(f.stateName).txt")
+    }
+    private func filterText(_ f: KeptFolder) -> String {
+        (f.extraFilters + config.commonFilters + [Backups.filter]).joined(separator: "\n") + "\n"
+    }
+
+    private func pendingFor(_ f: KeptFolder, filters: URL) async throws -> PendingDeletions {
+        try await Pending.check(rclone: config.rclone, work: workDir(f), filters: filters,
+                                local: config.localURL(f), remote: config.remote(for: f) + f.path)
+    }
+
+    /// What a Repair of the folder would bring back, remembered: a Repair that keeps deletions
+    /// applies only what was found here (and is still so then). Checked with the excludes the
+    /// merge will use, without touching the folder's filters file.
+    private func checkDeletions(_ f: KeptFolder) async throws -> PendingDeletions {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ocb-filters-\(UUID().uuidString).txt")
+        try filterText(f).write(to: tmp, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let p = try await pendingFor(f, filters: tmp)
+        delSeen[f.key] = p
+        return p
+    }
+
+    private func keepDeletions(_ run: FolderRun) async throws {
+        guard let seen = delSeen.removeValue(forKey: run.f.key) else { throw Pending.Failure.text("no check to go by") }
+        let p = Pending.approvedOnly(try await pendingFor(run.f, filters: run.filters), seen: seen)
+        guard p.count > 0 || !p.localDirs.isEmpty || !p.remoteDirs.isEmpty else { return }
+        let stamp = Backups.stamp() + "-deleted"
+        try await Pending.apply(p, rclone: config.rclone, work: run.work, local: run.local,
+                                remote: config.remote(for: run.f) + run.f.path,
+                                localBackup: Backups.localDir(config.stateURL, run.f.stateName, stamp),
+                                remoteBackup: Backups.remoteDir(config.remote(for: run.f), run.f.stateName, stamp))
+        Log.line("\(run.f.path): carried \(p.count) deletion(s) across before the merge (copies in the \(stamp) backups)")
+    }
+
+    /// A folder parked because its excludes changed is checked once for each time it was parked
+    /// (the reason file's time), not every interval.
+    private func excludesRecoverDue(_ f: KeptFolder) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: stateFile(f, ".initialised").path),
+              let t = (try? fm.attributesOfItem(atPath: stateFile(f, ".needs-repair").path))?[.modificationDate] as? Date
+        else { return false }
+        if exclTried[f.key] == t { return false }
+        exclTried[f.key] = t
+        return true
+    }
+
+    /// The folder was parked because its excludes changed. If no deletion is waiting to reach
+    /// the other side, the merge can't bring anything back: it merges now, as after an excludes
+    /// change the app made itself. Otherwise it keeps waiting for Repair, which says what would
+    /// come back.
+    private func recoverExcludes(_ run: FolderRun, _ reason: String) async -> Bool {
+        let f = run.f
+        let fm = FileManager.default
+        let p: PendingDeletions
+        do { p = try await pendingFor(f, filters: run.filters) } catch {
+            Log.line("\(f.path): parked after an excludes change; can't check for deletions (\(error.localizedDescription)); waiting for Repair")
+            status[f.key]?.state = .needsRepair(reason)
+            return false
+        }
+        if p.count > 0 {
+            Log.line("\(f.path): parked after an excludes change; \(p.count) deletion(s) would come back, so it waits for Repair")
+            status[f.key]?.state = .needsRepair(reason)
+            return false
+        }
+        Log.line("\(f.path): parked after an excludes change; no deletions pending, merging")
+        try? fm.removeItem(at: stateFile(f, ".needs-repair"))
+        try? fm.removeItem(at: stateFile(f, ".drift-parked"))
+        if await filtersUpgradeMerge(run) { return true }
+        if !fm.fileExists(atPath: stateFile(f, ".needs-repair").path), !fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path) {
+            // The merge failed and won't be tried again by itself: back to waiting for Repair,
+            // without checking again for this park.
+            markNeedsRepair(f, reason)
+            exclTried[f.key] = (try? fm.attributesOfItem(atPath: stateFile(f, ".needs-repair").path))?[.modificationDate] as? Date
+        }
+        return false
     }
 
     /// Only while the folder is blocked for that reason, never when the server copy is missing.

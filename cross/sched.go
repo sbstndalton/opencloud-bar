@@ -368,6 +368,8 @@ func (e *Engine) runItem(f KeptFolder, it workItem, state string) {
 	if r := e.needsRepairReason(f); r != "" {
 		if exists(e.stateFile(f, ".drift-parked")) {
 			e.syncFolder(f, modeDriftRetry)
+		} else if isExcludesReason(r) && e.excludesRecoverDue(f) {
+			e.syncFolder(f, modeExcludesRecover)
 		} else {
 			e.setState(f, StNeedsRepair, r)
 		}

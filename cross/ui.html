@@ -363,8 +363,23 @@ function folderDetail(f) {
     h("button", { class: "btn", disabled: !S.config.serverURL, "aria-label": "Open " + f.name + " in OpenCloud in the browser", onclick: () => act(() => post("open", { kind: "item-web", folder: f.path, path: "" })) }, "Open in Browser"),
     h("button", { class: "btn", disabled: !S.config.configured || S.status.paused || f.state === "syncing" || !!f.queued,
       onclick: () => act(() => post("sync", { path: f.path }), "Sync started") }, "Sync Now")];
-  if (f.state === "needs-repair") acts.push(h("button", { class: "btn", onclick: () => {
-    if (confirm("Repair " + f.name + "?\n\nThis merges this computer's copy with OpenCloud. For each file the newer copy wins; the older copies are kept in the backups (.opencloud-bar-backups in OpenCloud, and on this computer). Files deleted since the last good sync will come back.")) act(() => post("repair", { path: f.path }), waits("Repair started"));
+  if (f.state === "needs-repair") acts.push(h("button", { class: "btn", onclick: async (ev) => {
+    const btn = ev.currentTarget;
+    const intro = "Repair " + f.name + "?\n\nThis merges this computer's copy with OpenCloud. For each file the newer copy wins; the older copies are kept in the backups (.opencloud-bar-backups in OpenCloud, and on this computer).";
+    // What a merge would bring back: files deleted on one side since the last good sync.
+    let chk = { checked: false };
+    btn.disabled = true; toast("Checking for deleted files…");
+    try { chk = await get("repair-check?path=" + encodeURIComponent(f.path)); } catch (e) { chk = { checked: false, error: e.message }; }
+    btn.disabled = false;
+    let keep = false;
+    if (chk.checked && chk.count > 0) {
+      keep = confirm(intro + "\n\n" + chk.text + ".\n\nOK: keep them deleted (they are moved to the backups first, then the folder is merged).\nCancel: decide whether they may come back.");
+      if (!keep && !confirm("Repair " + f.name + " and let the " + chk.count + " deleted file(s) come back?")) return;
+    } else {
+      const note = chk.checked ? "No deleted files will come back." : "Couldn't check for deleted files" + (chk.error ? " (" + chk.error + ")" : "") + ": files deleted since the last good sync may come back.";
+      if (!confirm(intro + "\n\n" + note)) return;
+    }
+    act(() => post("repair", { path: f.path, keepDeleted: keep }), waits("Repair started"));
   } }, "Repair (Merge Both Sides)…"));
   if (f.state === "large-deletion") acts.push(h("button", { class: "btn", onclick: () => {
     if (confirm("Allow a large deletion in " + f.name + "?\n\n" + deletionPrompt(f.detail))) act(() => post("allow-delete", { path: f.path, side: f.detail || "", gen: f.blockGen || 0 }), waits("Started"));

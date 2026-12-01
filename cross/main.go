@@ -14,7 +14,8 @@
 //	opencloud-bar keep PATH [--local DIR] [--yes]
 //	opencloud-bar keep-drive PATH [--yes] [--dialogs]   PATH is inside the OpenCloud drive (the Explorer menu item runs this)
 //	opencloud-bar unkeep PATH         final sync, then move the local copy out of the way
-//	opencloud-bar repair PATH         merge both sides after "needs repair"
+//	opencloud-bar repair PATH         merge both sides after "needs repair" (--keep-deleted or
+//	                                  --restore-deleted when files deleted since the last sync would come back)
 //	opencloud-bar allow-delete PATH   apply a blocked large deletion
 //	opencloud-bar connect | eject     the on-demand drive
 //	opencloud-bar settings            open the settings page in the browser
@@ -58,7 +59,7 @@ func parsePauseArgs(args []string) (time.Duration, error) {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: opencloud-bar setup [URL] | logout [--force] | token | run [--no-tray] | status | sync [PATH] | pause [--for 1h] | resume |
-       keep PATH [--local DIR] [--yes] | keep-drive PATH [--yes] [--dialogs] | unkeep PATH | repair PATH | allow-delete PATH | connect | eject | settings |
+       keep PATH [--local DIR] [--yes] | keep-drive PATH [--yes] [--dialogs] | unkeep PATH | repair PATH [--keep-deleted|--restore-deleted] | allow-delete PATH | connect | eject | settings |
        check-updates | version | reload | quit [--force]`)
 	os.Exit(2)
 }
@@ -210,9 +211,34 @@ func main() {
 		fmt.Println("started; see `opencloud-bar status`")
 	case "repair":
 		path := needPath()
-		fmt.Println("Repair merges both sides: the newer copy of each file wins (the older copy is kept in .opencloud-bar-backups in OpenCloud, or in the backups folder on this computer), and files deleted since the last good sync come back.")
+		keep, restore := hasFlag("--keep-deleted"), hasFlag("--restore-deleted")
+		if keep && restore {
+			fail(errors.New("choose --keep-deleted or --restore-deleted, not both"))
+		}
+		fmt.Println("Repair merges both sides: the newer copy of each file wins (the older copy is kept in .opencloud-bar-backups in OpenCloud, or in the backups folder on this computer).")
+		var chk repairCheckResult
+		if status, body, err := callRaw("GET", "/repair-check", url.Values{"path": {path}}, 35*time.Minute); err == nil && status == 200 {
+			_ = json.Unmarshal(body, &chk)
+		}
+		switch {
+		case chk.Count > 0:
+			fmt.Println(chk.Text + ".")
+			if !keep && !restore {
+				fail(errors.New("add --keep-deleted to keep them deleted (moved to the backups first), or --restore-deleted to let them come back"))
+			}
+		case !chk.Checked:
+			fmt.Println("Couldn't check for deleted files (" + orText(chk.Error, "no answer") + "): files deleted since the last good sync may come back.")
+			keep = false
+		default:
+			keep = false
+			fmt.Println("No deleted files will come back.")
+		}
 		if askYes() {
-			if err := call("POST", "/repair", url.Values{"path": {path}}, nil); err != nil {
+			q := url.Values{"path": {path}}
+			if keep {
+				q.Set("keep", "1")
+			}
+			if err := call("POST", "/repair", q, nil); err != nil {
 				fail(err)
 			}
 		}
@@ -250,6 +276,16 @@ func needPath() string {
 		usage()
 	}
 	return os.Args[2]
+}
+
+// hasFlag: the command line has this flag after the command.
+func hasFlag(name string) bool {
+	for _, a := range os.Args[2:] {
+		if a == name {
+			return true
+		}
+	}
+	return false
 }
 
 func askYes() bool {
@@ -456,8 +492,13 @@ func apiHandler(e *Engine, stop func(), tok string, ui *webUI) http.Handler {
 		})
 		reply(w, err)
 	})
+	mux.HandleFunc("GET /repair-check", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := json.Marshal(e.repairCheck(r.URL.Query().Get("path")))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(b)
+	})
 	mux.HandleFunc("POST /repair", func(w http.ResponseWriter, r *http.Request) {
-		_, err := e.Repair(r.URL.Query().Get("path"))
+		_, err := e.RepairKeeping(r.URL.Query().Get("path"), r.URL.Query().Get("keep") == "1")
 		reply(w, err)
 	})
 	mux.HandleFunc("POST /allow-delete", func(w http.ResponseWriter, r *http.Request) {

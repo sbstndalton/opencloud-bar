@@ -498,10 +498,17 @@ func (u *webUI) handler(e *Engine) http.Handler {
 		})
 		jsonQueued(w, q, err)
 	})
+	mux.HandleFunc("GET /ui/api/repair-check", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, e.repairCheck(r.URL.Query().Get("path")))
+	})
 	mux.HandleFunc("POST /ui/api/repair", func(w http.ResponseWriter, r *http.Request) {
-		var b struct{ Path string }
+		// KeepDeleted: carry the deletions the last repair-check found across first.
+		var b struct {
+			Path        string
+			KeepDeleted bool
+		}
 		if readJSON(w, r, &b) {
-			q, err := e.Repair(b.Path)
+			q, err := e.RepairKeeping(b.Path, b.KeepDeleted)
 			jsonQueued(w, q, err)
 		}
 	})

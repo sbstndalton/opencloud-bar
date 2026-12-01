@@ -4,6 +4,18 @@ All notable changes to OpenCloud Bar. The format follows [Keep a Changelog](http
 
 The release workflow copies the section for a tag into that tag's GitHub release, so every version heading must stay in the form `## [X.Y.Z] - date`.
 
+## [2.7.3] - 2026-12-01
+
+### Fixed
+- **Repair no longer brings deleted files back without saying so.** A Repair is a newer-wins merge, which can't carry a deletion across. Before merging, the app now compares the folder's last bisync listings (`*.path1.lst` / `*.path2.lst` in its work folder) with both sides now (`rclone lsjson` with the folder's excludes). If files were deleted on one side since the last good sync and are still, unchanged, on the other, the confirmation says "N files deleted … since the last good sync will come back" and offers **Keep Them Deleted** (the default on the Mac) or **Let Them Come Back**. Keeping them moves their other copies to the backups (`<stamp>-deleted`, in `.opencloud-bar-backups` in OpenCloud or the local backups folder) before the merge, then removes the deleted folders if they are empty. Only what the check showed, and is still so when the Repair runs, is applied; if the check can't be repeated then, nothing is merged and the folder asks for Repair again. A file deleted on one side but edited on the other still comes back (the edit wins). An emptied side (a disconnected disk, a vanished server folder) is never read as deletions. Mac and Windows/Linux.
+- **Folders parked because their excludes changed recover by themselves.** A folder waiting for Repair with "the excludes changed…" (parked by 2.7.1, or a filters file edited by hand) is checked once per park by the next sync. If no deleted file would come back, it gets the one backed-up merge, as after an excludes change made in the app; otherwise it keeps waiting for Repair, which then says what would come back.
+
+### Added
+- Windows/Linux: `GET /ui/api/repair-check` and the control API's `GET /repair-check`; `POST /ui/api/repair` takes `"keepDeleted": true` and `POST /repair` takes `keep=1`. `opencloud-bar repair PATH` prints the check and needs `--keep-deleted` or `--restore-deleted` when deleted files would come back.
+
+### Tests
+- `cross/pending_test.go`: the listing parser (quoted and Unicode names, folders, time zones, an unreadable line failing the listing), the comparison (deleted here, deleted in OpenCloud, edited on the other side, sub-second times, emptied sides, top-most folders), approved-only, the newest listing pair, and with rclone installed a real bisync whose listings and `lsjson` find a deletion on each side. `cross/pending_unix_test.go`: a parked folder merging when nothing would come back, waiting (and not checking again) when something would, other reasons and missing listings left alone; Repair keeping deletions moves them to the backups before the merge, and merges nothing without a check. The Mac's DEBUG self-check (`--self-check`) covers the same parser and comparison cases.
+
 ## [2.7.2] - 2026-12-01
 
 ### Fixed
