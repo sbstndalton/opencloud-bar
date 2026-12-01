@@ -131,6 +131,8 @@ type Config struct {
 	Checkers              int          `json:"checkers,omitempty"`
 	Kept                  []KeptFolder `json:"kept"`
 	CommonFilters         []string     `json:"commonFilters"`
+	// The default excludes this config has been offered (migrateDefaultFilters); nil: before 2.7.2.
+	KnownDefaultFilters []string `json:"knownDefaultFilters,omitempty"`
 
 	// Browser sign-in (see auth.go). All three are optional; a config without them is a
 	// "legacy" config (SSH tunnel + named rclone remote) and behaves exactly as before.
@@ -284,8 +286,59 @@ func defaultConfig() Config {
 			"- .nextcloudsync.log", "- .sync-exclude.lst",
 			"- **/target/**", "- **/node_modules/**", "- **/.venv/**", "- **/__pycache__/**",
 			"- **/tmp_objdir-*/**",
+			"- .git/**", "- **/.git/**", "- **/.git",
 		},
 	}
+}
+
+// legacyDefaultFilters are the default excludes before 2.7.2 (no .git).
+var legacyDefaultFilters = []string{
+	"- *.tmp", "- .*.bundle.tmp", "- *~", "- .DS_Store", "- ._*", "- Thumbs.db",
+	"- .sync_*.db", "- .sync_*.db-*", "- .OpenCloudSync.log", "- .owncloudsync.log",
+	"- .nextcloudsync.log", "- .sync-exclude.lst",
+	"- **/target/**", "- **/node_modules/**", "- **/.venv/**", "- **/__pycache__/**",
+	"- **/tmp_objdir-*/**",
+}
+
+// migrateDefaultFilters adds to a saved config each default exclude it hasn't been offered
+// yet. A saved config keeps its own commonFilters, so before 2.7.2 a new default (.git) never
+// reached it. A default the user removed earlier stays removed. Reports whether c changed.
+func migrateDefaultFilters(c *Config) bool {
+	defaults := defaultConfig().CommonFilters
+	known := c.KnownDefaultFilters
+	if known == nil {
+		known = legacyDefaultFilters
+	}
+	changed := !slicesEqual(c.KnownDefaultFilters, defaults)
+	for _, d := range defaults {
+		if !containsStr(known, d) && !containsStr(c.CommonFilters, d) {
+			c.CommonFilters = append(c.CommonFilters, d)
+			changed = true
+		}
+	}
+	c.KnownDefaultFilters = append([]string{}, defaults...)
+	return changed
+}
+
+func containsStr(l []string, s string) bool {
+	for _, x := range l {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) || (a == nil) != (b == nil) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func appDir() string {
@@ -703,6 +756,18 @@ func loadConfig() (Config, error) {
 	if err := c.Validate(); err != nil {
 		return defaultConfig(), fmt.Errorf("settings problem: %w", err)
 	}
+	if !jsonHasKey(data, "commonFilters") {
+		c.KnownDefaultFilters = defaultConfig().CommonFilters // it has today's defaults
+	}
+	if migrateDefaultFilters(&c) {
+		// Only these two keys change: everything else in the file (unknown keys, inside kept
+		// folders too) stays exactly as it is.
+		_, _ = editConfig(func(raw map[string]json.RawMessage) error {
+			raw["commonFilters"] = mustJSON(c.CommonFilters)
+			raw["knownDefaultFilters"] = mustJSON(c.KnownDefaultFilters)
+			return nil
+		})
+	}
 	return c, nil
 }
 
@@ -900,4 +965,13 @@ func applySetup(serverURL, username string) error {
 		return err
 	}
 	return os.Rename(tmp, configFile())
+}
+
+func jsonHasKey(data []byte, key string) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(data, &m) != nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
 }

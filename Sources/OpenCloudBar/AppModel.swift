@@ -953,10 +953,28 @@ final class AppModel: ObservableObject {
             // then one automatic merge instead of a Repair for the user.
             fm.createFile(atPath: stateFile(f, ".filters-upgraded").path, contents: nil)
         }
+        let run = FolderRun(f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker)
+        if let old = try? String(contentsOf: filters, encoding: .utf8), old != filterText,
+           initialised, mode == .normal {
+            // The excludes changed, so rclone will want a resync: a merge, which can't carry a
+            // deletion across and brings deleted files back from the other side. First finish
+            // what the old excludes saw with one plain sync, so pending deletions reach the
+            // other side; then the merge has nothing to bring back.
+            if Backups.onlyAppFilterChanged(old, filterText) {   // as below, if this sync fails
+                fm.createFile(atPath: stateFile(f, ".filters-upgraded").path, contents: nil)
+            }
+            Log.line("\(f.path): the excludes changed; syncing once with the old ones first")
+            let flush = await bisync(run, kind: "sync (before the excludes change)", extra: [])
+            try? filterText.write(to: filters, atomically: true, encoding: .utf8)
+            if flush.status == 0 {
+                fm.createFile(atPath: stateFile(f, ".filters-upgraded").path, contents: nil)
+                return await filtersUpgradeMerge(run)
+            }
+            Log.line("\(f.path): the sync before the excludes change didn't finish; going on as usual")
+        }
         if (try? String(contentsOf: filters, encoding: .utf8)) != filterText {
             try? filterText.write(to: filters, atomically: true, encoding: .utf8)
         }
-        let run = FolderRun(f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker)
 
         if first {
             return await merge(run, kind: mode == .repair ? "merge (repair)" : "merge (first sync)").ok

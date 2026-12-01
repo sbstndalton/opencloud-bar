@@ -169,9 +169,36 @@ struct Config: Codable {
         "- .nextcloudsync.log", "- .sync-exclude.lst",
         "- **/target/**", "- **/node_modules/**", "- **/.venv/**", "- **/__pycache__/**",
         "- **/tmp_objdir-*/**",
+        "- .git/**", "- **/.git/**", "- **/.git",
+    ]
+    /// The default excludes this config has already been offered (see migrateDefaultFilters).
+    /// nil: a config from before 2.7.2, which knew only `legacyDefaultFilters`.
+    var knownDefaultFilters: [String]?
+    /// The default excludes before 2.7.2 (no `.git`).
+    static let legacyDefaultFilters: [String] = [
+        "- *.tmp", "- .*.bundle.tmp", "- *~", "- .DS_Store", "- ._*", "- Thumbs.db",
+        "- .sync_*.db", "- .sync_*.db-*", "- .OpenCloudSync.log", "- .owncloudsync.log",
+        "- .nextcloudsync.log", "- .sync-exclude.lst",
+        "- **/target/**", "- **/node_modules/**", "- **/.venv/**", "- **/__pycache__/**",
+        "- **/tmp_objdir-*/**",
     ]
 
-    init() {}
+    /// A saved config keeps its own commonFilters, so a default exclude added in a new version
+    /// never reached it (2.7.1 and before: a git repository in a kept folder synced its whole
+    /// `.git`). Adds each default line this config hasn't been offered yet; a default the user
+    /// removed earlier stays removed. Returns true if anything changed.
+    @discardableResult
+    mutating func migrateDefaultFilters() -> Bool {
+        let defaults = Config().commonFilters
+        let known = Set(knownDefaultFilters ?? Config.legacyDefaultFilters)
+        let add = defaults.filter { !known.contains($0) && !commonFilters.contains($0) }
+        let changed = !add.isEmpty || knownDefaultFilters != defaults
+        commonFilters += add
+        knownDefaultFilters = defaults
+        return changed
+    }
+
+    init() { knownDefaultFilters = commonFilters }
 
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
@@ -192,6 +219,8 @@ struct Config: Codable {
         stateDir = try c.decodeIfPresent(String.self, forKey: .stateDir) ?? def.stateDir
         kept = try c.decodeIfPresent([KeptFolder].self, forKey: .kept) ?? def.kept
         commonFilters = try c.decodeIfPresent([String].self, forKey: .commonFilters) ?? def.commonFilters
+        knownDefaultFilters = (try? c.decodeIfPresent([String].self, forKey: .knownDefaultFilters)) ?? nil
+        if !c.contains(.commonFilters) { knownDefaultFilters = def.commonFilters }   // it has the defaults as they are now
         serverURL = try c.decodeIfPresent(String.self, forKey: .serverURL)
         auth = try c.decodeIfPresent(String.self, forKey: .auth)
         useTunnel = try c.decodeIfPresent(Bool.self, forKey: .useTunnel)
@@ -395,8 +424,9 @@ struct Config: Codable {
             let c = Config(); c.save(); return (c, nil)
         }
         do {
-            let c = try JSONDecoder().decode(Config.self, from: Data(contentsOf: fileURL))
+            var c = try JSONDecoder().decode(Config.self, from: Data(contentsOf: fileURL))
             if let e = c.validationError() { return (Config(), "Settings problem: \(e)") }
+            if c.migrateDefaultFilters() { c.save() }
             return (c, nil)
         } catch {
             return (Config(), "Couldn't read the settings file (\(error.localizedDescription)). Fix it, then choose Settings… ▸ General ▸ Reload Settings.")

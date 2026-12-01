@@ -1038,6 +1038,23 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		_ = os.WriteFile(serverFile, []byte(cfg.ServerIdentityFor(f)), 0o600)
 	}
 	filters := cfg.filtersPath(f)
+	r := folderRun{cfg: cfg, f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker, trigger: trigger}
+	if b, err := os.ReadFile(filters); err == nil && string(b) != filtersText(cfg, f) && !first && mode == modeNormal {
+		// The excludes changed, so rclone will want a resync: a merge, which can't carry a
+		// deletion across and brings deleted files back from the other side. First finish what
+		// the old excludes saw with one plain sync, so pending deletions reach the other side.
+		if onlyAppFilterChanged(string(b), filtersText(cfg, f)) {
+			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600) // as below, if this sync fails
+		}
+		e.logLine("%s: the excludes changed; syncing once with the old ones first", f.Path)
+		_, ferr := e.bisync(r, "sync (before the excludes change)")
+		_ = os.WriteFile(filters, []byte(filtersText(cfg, f)), 0o600)
+		if ferr == nil {
+			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600)
+			return e.filtersUpgradeMerge(r)
+		}
+		e.logLine("%s: the sync before the excludes change didn't finish; going on as usual", f.Path)
+	}
 	if b, err := os.ReadFile(filters); string(b) != filtersText(cfg, f) {
 		if err == nil && onlyAppFilterChanged(string(b), filtersText(cfg, f)) {
 			// Only the app's own line changed (an upgrade): rclone will want a resync, which
@@ -1046,7 +1063,6 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		}
 		_ = os.WriteFile(filters, []byte(filtersText(cfg, f)), 0o600)
 	}
-	r := folderRun{cfg: cfg, f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker, trigger: trigger}
 
 	if first {
 		kind := "merge (first sync)"
