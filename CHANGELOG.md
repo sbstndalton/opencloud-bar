@@ -12,7 +12,7 @@ The release workflow copies the section for a tag into that tag's GitHub release
 - **Changing the excludes no longer brings deleted files back.** A filters change makes rclone start the sync history over with a newer-wins merge, and a merge can't carry a deletion across: files deleted on one side since the last sync came back from the other. The app now runs one plain sync with the old excludes first, so pending deletions reach the other side, and then does the one backed-up merge, without asking for Repair. If that first sync fails, the app falls back to what it did before. This also covers a `config.json` that was edited by hand while the app was quit. Mac and Windows/Linux.
 
 ### Tests
-- `cross/v272_test.go`: the default-exclude migration (added once, no duplicates, a removed default stays removed) and the sync with the old excludes before the merge.
+- `cross/v272_test.go`: the default-exclude migration (added once, no duplicates, a removed default stays removed). `cross/v272_unix_test.go`: the sync with the old excludes before the merge.
 
 ## [2.7.1] - 2026-11-28
 
