@@ -152,6 +152,12 @@ type Engine struct {
 	batchN, batchDone int
 	transfers         map[string][]Transfer // files in flight per folder key, from the progress blocks (transfers.go)
 	driveQ            driveQueueCache
+	// Deletions a merge would undo (pending.go): what the last check found per folder, the
+	// Repairs that keep them deleted, and when each folder parked after an excludes change
+	// was last checked.
+	delSeen    map[string]pendingDeletions
+	repairKeep map[string]bool
+	exclTried  map[string]time.Time
 }
 
 const syncTimeout = 3 * time.Hour
@@ -931,6 +937,8 @@ const (
 	modeRepair
 	modeAllowBigDeletion
 	modeDriftRetry // a folder parked after drift: a plain sync, no merge
+	// a folder parked because its excludes changed: merges if no deletion would come back
+	modeExcludesRecover
 )
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -979,7 +987,7 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		e.mu.Unlock()
 	}()
 	parkedReason := ""
-	if mode == modeDriftRetry {
+	if mode == modeDriftRetry || mode == modeExcludesRecover {
 		parkedReason = readReason(cfg.statePath(f, ".needs-repair"))
 	}
 	e.setState(f, StSyncing, "")
@@ -994,6 +1002,14 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 			return false
 		}
 	}
+	if mode == modeExcludesRecover && (!initialised || !isExcludesReason(parkedReason)) {
+		if parkedReason != "" {
+			e.setState(f, StNeedsRepair, parkedReason)
+		} else {
+			e.setState(f, StIdle, "")
+		}
+		return false
+	}
 	if mode == modeDriftRetry && (!initialised || parkedReason == "") {
 		_ = os.Remove(cfg.statePath(f, ".drift-parked"))
 		if parkedReason != "" {
@@ -1005,7 +1021,7 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	}
 	// stillParked keeps a parked folder waiting for Repair whatever stopped this try.
 	stillParked := func() bool {
-		if mode == modeDriftRetry {
+		if mode == modeDriftRetry || mode == modeExcludesRecover {
 			e.setState(f, StNeedsRepair, parkedReason)
 		}
 		return false
@@ -1062,6 +1078,17 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600)
 		}
 		_ = os.WriteFile(filters, []byte(filtersText(cfg, f)), 0o600)
+	}
+	if mode == modeExcludesRecover {
+		return e.recoverExcludes(r, parkedReason)
+	}
+	if mode == modeRepair && e.takeRepairKeep(f.Key()) {
+		// The user chose to keep the deletions found before: carry them across first, so the
+		// merge doesn't bring them back. If that can't be done, nothing is merged.
+		if err := e.keepDeletions(r); err != nil {
+			e.markNeedsRepair(f, "couldn't keep the deleted files deleted ("+err.Error()+"); choose Repair again")
+			return false
+		}
 	}
 
 	if first {
@@ -1474,7 +1501,11 @@ func (e *Engine) needsRepair(f KeptFolder) bool {
 
 // Repair merges both sides of a folder that needs it. It runs as the only sync activity; when
 // it waits (queued), it looks the folder up again and only runs if it still needs a repair.
-func (e *Engine) Repair(path string) (queued bool, err error) {
+func (e *Engine) Repair(path string) (queued bool, err error) { return e.RepairKeeping(path, false) }
+
+// RepairKeeping is Repair; keepDeleted first carries the deletions CheckDeletions found (and
+// that are still so) across, so they stay deleted.
+func (e *Engine) RepairKeeping(path string, keepDeleted bool) (queued bool, err error) {
 	f, ok := e.find(path)
 	if !ok {
 		return false, fmt.Errorf("%q isn't a kept folder", path)
@@ -1498,6 +1529,12 @@ func (e *Engine) Repair(path string) (queued bool, err error) {
 		// A repair the user chose also resets the daily automatic-merge allowance.
 		_ = os.Remove(e.stateFile(cur, ".auto-merge"))
 		_ = os.Remove(e.stateFile(cur, ".drift-parked"))
+		e.mu.Lock()
+		if e.repairKeep == nil {
+			e.repairKeep = map[string]bool{}
+		}
+		e.repairKeep[key] = keepDeleted
+		e.mu.Unlock()
 		e.syncFolder(cur, modeRepair)
 	})
 }

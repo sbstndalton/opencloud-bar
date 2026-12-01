@@ -1,0 +1,330 @@
+import Foundation
+
+/// Deletions a merge would undo. A merge (`bisync --resync --resync-mode newer`: Repair, the
+/// merge after an excludes change) keeps every file found on either side, so a file deleted on
+/// one side since the last good sync comes back from the other. bisync's listings in the work
+/// folder (`*.path1.lst` for this Mac, `*.path2.lst` for OpenCloud) say what both sides held
+/// after that sync; comparing them with both sides now finds those deletions.
+/// Same rules as cross/pending.go.
+struct ListEntry: Equatable {
+    var size: Int64
+    var mod: Date
+    var dir: Bool
+}
+
+struct PendingDeletions: Equatable {
+    var local: [String] = []       // deleted on this Mac, still in OpenCloud
+    var remote: [String] = []      // deleted in OpenCloud, still on this Mac
+    var localDirs: [String] = []   // top-most folders deleted on this Mac, still in OpenCloud
+    var remoteDirs: [String] = []
+    var changed = 0                // deleted on one side, changed on the other since: they come back
+
+    var count: Int { local.count + remote.count }
+
+    func sample(_ n: Int) -> [String] { Array((local + remote).sorted().prefix(n)) }
+
+    /// What a merge would do with them, for the Repair confirmation; "" when nothing.
+    var text: String {
+        let n = count
+        guard n > 0 else { return "" }
+        let where_ = remote.isEmpty ? " on this Mac" : local.isEmpty ? " in OpenCloud" : ""
+        var s = "\(n) \(n == 1 ? "file" : "files") deleted\(where_) since the last good sync will come back"
+        let ex = sample(3)
+        if !ex.isEmpty { s += " (" + ex.joined(separator: ", ") + (n > ex.count ? ", …" : "") + ")" }
+        return s
+    }
+}
+
+enum Pending {
+    enum Failure: Error, LocalizedError {
+        case text(String)
+        var errorDescription: String? { if case .text(let s) = self { return s }; return nil }
+    }
+
+    // "<flags> <size> <hash> <id> <modtime> <quoted name>", as rclone writes it.
+    private static let lineRE = try! NSRegularExpression(pattern: #"^(\S)\s+(-?\d+) (\S+) (\S+) (\S+) (".*")$"#)
+    private static let timeRE = try! NSRegularExpression(pattern: #"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)$"#)
+
+    /// rclone's listing times ("…T14:37:47.608870658+0000") and lsjson's (RFC 3339).
+    static func parseTime(_ s: String) -> Date? {
+        let ns = s as NSString
+        guard let m = timeRE.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let base = ns.substring(with: m.range(at: 1))
+        var zone = ns.substring(with: m.range(at: 3))
+        if zone == "Z" { zone = "+0000" }
+        zone = zone.replacingOccurrences(of: ":", with: "")
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
+        guard var d = f.date(from: base + zone) else { return nil }
+        if m.range(at: 2).location != NSNotFound {
+            let frac = ns.substring(with: m.range(at: 2))
+            d += (Double("0." + frac) ?? 0)
+        }
+        return d
+    }
+
+    /// Undoes Go's %q (strconv.Quote): the escapes it writes.
+    static func unquote(_ q: String) -> String? {
+        let b = Array(q.utf8)
+        guard b.count >= 2, b.first == UInt8(ascii: "\""), b.last == UInt8(ascii: "\"") else { return nil }
+        var out: [UInt8] = []
+        var i = 1
+        let end = b.count - 1
+        func hex(_ n: Int) -> UInt32? {
+            guard i + n <= end, let v = UInt32(String(decoding: b[i..<i + n], as: UTF8.self), radix: 16) else { return nil }
+            i += n
+            return v
+        }
+        while i < end {
+            let c = b[i]; i += 1
+            if c == UInt8(ascii: "\"") { return nil }
+            guard c == UInt8(ascii: "\\") else { out.append(c); continue }
+            guard i < end else { return nil }
+            let e = b[i]; i += 1
+            switch e {
+            case UInt8(ascii: "a"): out.append(7)
+            case UInt8(ascii: "b"): out.append(8)
+            case UInt8(ascii: "f"): out.append(12)
+            case UInt8(ascii: "n"): out.append(10)
+            case UInt8(ascii: "r"): out.append(13)
+            case UInt8(ascii: "t"): out.append(9)
+            case UInt8(ascii: "v"): out.append(11)
+            case UInt8(ascii: "\\"), UInt8(ascii: "\""), UInt8(ascii: "'"): out.append(e)
+            case UInt8(ascii: "x"):
+                guard let v = hex(2) else { return nil }
+                out.append(UInt8(v))
+            case UInt8(ascii: "u"), UInt8(ascii: "U"):
+                guard let v = hex(e == UInt8(ascii: "u") ? 4 : 8), let sc = Unicode.Scalar(v) else { return nil }
+                out.append(contentsOf: Array(String(Character(sc)).utf8))
+            case UInt8(ascii: "0")...UInt8(ascii: "7"):
+                guard i + 2 <= end, let v = UInt8(String(decoding: b[(i - 1)..<(i + 2)], as: UTF8.self), radix: 8) else { return nil }
+                i += 2
+                out.append(v)
+            default: return nil
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    /// A bisync listing. A line it can't read fails the whole listing: one only partly
+    /// understood must not count the rest as deleted.
+    static func parseListing(_ text: String) throws -> [String: ListEntry] {
+        var out: [String: ListEntry] = [:]
+        for raw in text.components(separatedBy: "\n") {
+            let line = raw.hasSuffix("\r") ? String(raw.dropLast()) : raw
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let ns = line as NSString
+            guard let m = lineRE.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+                  let name = unquote(ns.substring(with: m.range(at: 6))),
+                  let mod = parseTime(ns.substring(with: m.range(at: 5))) else {
+                throw Failure.text("unreadable listing line \(line)")
+            }
+            out[name] = ListEntry(size: Int64(ns.substring(with: m.range(at: 2))) ?? 0, mod: mod,
+                                  dir: ns.substring(with: m.range(at: 1)) == "d")
+        }
+        return out
+    }
+
+    /// The folder's last listings (this Mac's, OpenCloud's): the newest pair in the work folder.
+    static func findListings(_ work: URL) -> (URL, URL)? {
+        let fm = FileManager.default
+        var best: (URL, URL, Date)?
+        for name in (try? fm.contentsOfDirectory(atPath: work.path)) ?? [] where name.hasSuffix(".path1.lst") {
+            let p1 = work.appendingPathComponent(name)
+            let p2 = work.appendingPathComponent(String(name.dropLast(".path1.lst".count)) + ".path2.lst")
+            guard fm.fileExists(atPath: p2.path),
+                  let t = (try? fm.attributesOfItem(atPath: p1.path))?[.modificationDate] as? Date else { continue }
+            if best == nil || t > best!.2 { best = (p1, p2, t) }
+        }
+        return best.map { ($0.0, $0.1) }
+    }
+
+    /// Unchanged since the listing: size, and the time to the second (WebDAV keeps seconds).
+    static func same(_ a: ListEntry, _ b: ListEntry) -> Bool {
+        a.size == b.size && abs(a.mod.timeIntervalSince(b.mod)) <= 1
+    }
+
+    static func topDirs(_ dirs: [String]) -> [String] {
+        var out: [String] = []
+        for d in dirs.sorted() where !(out.last.map { d.hasPrefix($0 + "/") } ?? false) { out.append(d) }
+        return out
+    }
+
+    /// The deletions a merge would undo. last1/last2: the last listings; now1/now2: both sides now.
+    static func compare(last1: [String: ListEntry], last2: [String: ListEntry],
+                        now1: [String: ListEntry], now2: [String: ListEntry]) throws -> PendingDeletions {
+        func files(_ m: [String: ListEntry]) -> Int { m.values.filter { !$0.dir }.count }
+        // An emptied side is a missing disk or a vanished server folder, not deletions.
+        if files(now1) == 0 && files(last1) > 0 { throw Failure.text("this Mac's copy is empty") }
+        if files(now2) == 0 && files(last2) > 0 { throw Failure.text("the copy in OpenCloud is empty") }
+        var p = PendingDeletions()
+        func side(_ lastGone: [String: ListEntry], _ lastOther: [String: ListEntry],
+                  _ nowGone: [String: ListEntry], _ nowOther: [String: ListEntry]) -> ([String], [String]) {
+            var gone: [String] = [], dirs: [String] = []
+            for (name, was) in lastGone where nowGone[name] == nil {
+                guard let cur = nowOther[name], cur.dir == was.dir else { continue }   // gone on both sides
+                if was.dir { dirs.append(name); continue }
+                if let old = lastOther[name], same(cur, old) { gone.append(name) } else { p.changed += 1 }
+            }
+            return (gone.sorted(), topDirs(dirs))
+        }
+        (p.local, p.localDirs) = side(last1, last2, now1, now2)
+        (p.remote, p.remoteDirs) = side(last2, last1, now2, now1)
+        return p
+    }
+
+    /// Keeps the deletions the user saw and agreed to (found again now).
+    static func approvedOnly(_ now: PendingDeletions, seen: PendingDeletions) -> PendingDeletions {
+        func keep(_ a: [String], _ b: [String]) -> [String] { let s = Set(b); return a.filter { s.contains($0) } }
+        return PendingDeletions(local: keep(now.local, seen.local), remote: keep(now.remote, seen.remote),
+                                localDirs: keep(now.localDirs, seen.localDirs), remoteDirs: keep(now.remoteDirs, seen.remoteDirs))
+    }
+
+    private struct LsjsonEntry: Decodable {
+        let Path: String
+        let Size: Int64
+        let ModTime: String
+        let IsDir: Bool
+    }
+
+    static func parseLsjson(_ data: Data) throws -> [String: ListEntry] {
+        var m: [String: ListEntry] = [:]
+        for e in try JSONDecoder().decode([LsjsonEntry].self, from: data) {
+            guard let t = parseTime(e.ModTime) else { throw Failure.text("unreadable time \(e.ModTime)") }
+            m[e.Path] = ListEntry(size: e.Size, mod: t, dir: e.IsDir)
+        }
+        return m
+    }
+
+    /// One side as it is now, with the folder's excludes (stdout only: rclone's notices go elsewhere).
+    static func listNow(rclone: String, filters: URL, target: String) async throws -> [String: ListEntry] {
+        let (status, out, err): (Int32, Data, Data) = await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: rclone)
+                p.arguments = ["lsjson", "-R", "--no-mimetype", "--filter-from", filters.path, target]
+                p.environment = Shell.environment()
+                let o = Pipe(), e = Pipe()
+                p.standardOutput = o
+                p.standardError = e
+                let errData = Box()
+                do { try p.run() } catch {
+                    cont.resume(returning: (-1, Data(), Data("\(error)".utf8))); return
+                }
+                DispatchQueue.global().async { errData.set(e.fileHandleForReading.readDataToEndOfFile()) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 30 * 60) { if p.isRunning { p.terminate() } }
+                let data = o.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                cont.resume(returning: (p.terminationStatus, data, errData.get()))
+            }
+        }
+        guard status == 0 else {
+            let last = String(decoding: err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                .components(separatedBy: "\n").last ?? ""
+            throw Failure.text("couldn't list \(target): \(last)")
+        }
+        return try parseLsjson(out)
+    }
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var d = Data()
+        private let done = DispatchSemaphore(value: 0)
+        func set(_ v: Data) { lock.lock(); d = v; lock.unlock(); done.signal() }
+        func get() -> Data { done.wait(); lock.lock(); defer { lock.unlock() }; return d }
+    }
+
+    /// Checks one folder: its last listings against both sides now.
+    static func check(rclone: String, work: URL, filters: URL, local: URL, remote: String) async throws -> PendingDeletions {
+        guard let (p1, p2) = findListings(work) else { throw Failure.text("no sync history to compare with") }
+        let last1 = try parseListing(try String(contentsOf: p1, encoding: .utf8))
+        let last2 = try parseListing(try String(contentsOf: p2, encoding: .utf8))
+        let now1 = try await listNow(rclone: rclone, filters: filters, target: local.path)
+        let now2 = try await listNow(rclone: rclone, filters: filters, target: remote)
+        return try compare(last1: last1, last2: last2, now1: now1, now2: now2)
+    }
+
+    /// Carries the deletions across before a merge: each file deleted on one side is moved from
+    /// the other side into that side's backups (<stamp>-deleted), so the merge has nothing to
+    /// bring back and the file can still be restored. Then the deleted folders go, if empty.
+    static func apply(_ p: PendingDeletions, rclone: String, work: URL, local: URL, remote: String,
+                      localBackup: URL, remoteBackup: String) async throws {
+        func move(_ names: [String], from: String, to: String) async throws {
+            let list = names.filter { !$0.contains("\n") && !$0.contains("\r") }   // can't be listed: it comes back
+            guard !list.isEmpty else { return }
+            let file = work.appendingPathComponent("deletions.txt")
+            try (list.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let r = await Shell.run(rclone, ["move", from, to, "--files-from-raw", file.path, "--no-traverse", "--log-level", "INFO"], timeout: 3600)
+            if r.status != 0 {
+                throw Failure.text(r.output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n").last ?? "rclone move failed")
+            }
+        }
+        do { try await move(p.local, from: remote, to: remoteBackup) } catch {
+            throw Failure.text("couldn't remove the files deleted on this Mac from OpenCloud: \(error.localizedDescription)")
+        }
+        do { try await move(p.remote, from: local.path, to: localBackup.path) } catch {
+            throw Failure.text("couldn't remove the files deleted in OpenCloud from this Mac: \(error.localizedDescription)")
+        }
+        // Only empty folders go (rmdirs never removes a file).
+        for d in p.localDirs { _ = await Shell.run(rclone, ["rmdirs", remote + "/" + d], timeout: 600) }
+        for d in p.remoteDirs { _ = await Shell.run(rclone, ["rmdirs", local.appendingPathComponent(d).path], timeout: 600) }
+    }
+
+    /// The needs-repair reason of a folder parked because its excludes changed (2.7.1, or a
+    /// filters file edited by hand).
+    static func isExcludesReason(_ r: String) -> Bool { r.hasPrefix("the excludes changed") }
+}
+
+#if DEBUG
+extension Pending {
+    /// The cases of cross/pending_test.go. DEBUG builds only (`--self-check` runs it and quits).
+    static func selfCheck() {
+        let listing = "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n" +
+            "d       -1 - - 2026-12-01T14:37:47.611275989+0000 \"empty\"\n" +
+            "d       -1 - - 2026-12-01T14:37:47.608944116+0000 \"sub\"\n" +
+            "-        2 - - 2026-12-01T14:37:47.608991991+0000 \"sub/we\\\"ird name.txt\"\n" +
+            "-        3 md5:abc - 2026-12-01T14:37:47.608870658+0000 \"x.txt\"\n" +
+            "-  1234567 - - 2026-12-01T14:37:47.000000000-0500 \"ünï/ça va.txt\"\n"
+        let m = try! parseListing(listing)
+        precondition(m.count == 5, "Pending self-check: entries \(m)")
+        precondition(m["sub/we\"ird name.txt"]?.size == 2 && m["sub"]?.dir == true && m["empty"]?.dir == true, "Pending self-check: names")
+        precondition(m["ünï/ça va.txt"]?.size == 1234567, "Pending self-check: unicode")
+        precondition(m["ünï/ça va.txt"]!.mod == parseTime("2026-12-01T19:37:47Z")!, "Pending self-check: zone")
+        precondition(abs(m["x.txt"]!.mod.timeIntervalSince(parseTime("2026-12-01T14:37:47.608870658Z")!)) < 0.001
+                     && parseTime("2026-12-01T09:37:47.6-05:00") != nil, "Pending self-check: times")
+        precondition((try? parseListing("- garbage\n")) == nil, "Pending self-check: bad line")
+        precondition(unquote(#""a\tb\\c\x41\u00e9\U0001F600\101""#) == "a\tb\\cAé😀A" && unquote(#""bad"x""#) == nil, "Pending self-check: unquote")
+
+        let base = parseTime("2026-12-01T10:00:00Z")!
+        func lst(_ e: [(String, Int)]) -> [String: ListEntry] {
+            var out: [String: ListEntry] = [:]
+            for (n, v) in e {
+                out[n] = v < 0 ? ListEntry(size: -1, mod: base, dir: true) : ListEntry(size: Int64(v), mod: base + Double(v * 60), dir: false)
+            }
+            return out
+        }
+        let last = lst([("a.txt", 1), ("b.txt", 2), ("c.txt", 3), ("d.txt", 4), ("old", -1), ("old/x", 5), ("old/in", -1), ("old/in/y", 6), ("keep.txt", 9)])
+        let now1 = lst([("b.txt", 2), ("d.txt", 4), ("keep.txt", 9)])
+        let now2 = lst([("a.txt", 1), ("c.txt", 30), ("old", -1), ("old/x", 5), ("old/in", -1), ("old/in/y", 6), ("keep.txt", 9)])
+        let p = try! compare(last1: last, last2: last, now1: now1, now2: now2)
+        precondition(p.local == ["a.txt", "old/in/y", "old/x"] && p.remote == ["b.txt", "d.txt"], "Pending self-check: \(p)")
+        precondition(p.localDirs == ["old"] && p.remoteDirs.isEmpty && p.changed == 1 && p.count == 5, "Pending self-check: dirs \(p)")
+        precondition(p.text.hasPrefix("5 files deleted since the last good sync will come back (a.txt, b.txt, d.txt, …)"), "Pending self-check: \(p.text)")
+        var near = lst([("a.txt", 1), ("z", 2)])
+        near["a.txt"]!.mod += 0.9
+        let one = try! compare(last1: lst([("a.txt", 1), ("z", 2)]), last2: lst([("a.txt", 1), ("z", 2)]), now1: lst([("z", 2)]), now2: near)
+        precondition(one.text == "1 file deleted on this Mac since the last good sync will come back (a.txt)", "Pending self-check: \(one.text)")
+        precondition((try! compare(last1: last, last2: last, now1: last, now2: last)) == PendingDeletions(), "Pending self-check: clean")
+        precondition((try? compare(last1: last, last2: last, now1: lst([("old", -1)]), now2: last)) == nil
+                     && (try? compare(last1: last, last2: last, now1: last, now2: [:])) == nil, "Pending self-check: emptied side")
+        let ap = approvedOnly(PendingDeletions(local: ["a", "new"], remote: ["b"], localDirs: ["d"]), seen: PendingDeletions(local: ["a"], remote: ["b", "gone"]))
+        precondition(ap.local == ["a"] && ap.remote == ["b"] && ap.localDirs.isEmpty, "Pending self-check: approved")
+        let js = Data(#"[{"Path":"a b","Name":"a b","Size":3,"ModTime":"2026-12-01T10:00:00.5+01:00","IsDir":false}]"#.utf8)
+        precondition((try? parseLsjson(js))?["a b"]?.size == 3, "Pending self-check: lsjson")
+        precondition(isExcludesReason("the excludes changed, so the sync history must start over; choose Repair")
+                     && !isExcludesReason("sync history is out of date"), "Pending self-check: reason")
+    }
+}
+#endif
