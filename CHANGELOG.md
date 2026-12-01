@@ -4,6 +4,16 @@ All notable changes to OpenCloud Bar. The format follows [Keep a Changelog](http
 
 The release workflow copies the section for a tag into that tag's GitHub release, so every version heading must stay in the form `## [X.Y.Z] - date`.
 
+## [2.7.2] - 2026-12-01
+
+### Fixed
+- **Git repositories in kept folders no longer sync their `.git` folders.** `.git` is now excluded by default (`- .git/**`, `- **/.git/**`, `- **/.git`). Before, every clone or worktree inside a kept folder uploaded its whole object store, and churn there could leave the folder needing Repair.
+- **New default excludes now reach existing installs.** A saved `config.json` kept its own `commonFilters`, so a default added in a later version never applied. On load the app now adds each default exclude the config hasn't been offered yet. A default you removed stays removed (`knownDefaultFilters` in `config.json` records what was offered). This changes the folders' excludes once, which is then handled as below.
+- **Changing the excludes no longer brings deleted files back.** A filters change makes rclone start the sync history over with a newer-wins merge, and a merge can't carry a deletion across: files deleted on one side since the last sync came back from the other. The app now runs one plain sync with the old excludes first, so pending deletions reach the other side, and then does the one backed-up merge, without asking for Repair. If that first sync fails, the app falls back to what it did before. This also covers a `config.json` that was edited by hand while the app was quit. Mac and Windows/Linux.
+
+### Tests
+- `cross/v272_test.go`: the default-exclude migration (added once, no duplicates, a removed default stays removed). `cross/v272_unix_test.go`: the sync with the old excludes before the merge.
+
 ## [2.7.1] - 2026-11-28
 
 ### Fixed
