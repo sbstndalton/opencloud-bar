@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -41,7 +42,7 @@ type runTimes struct {
 const (
 	defaultParallel = 2
 	maxParallel     = 4
-	paceMax         = 30 * time.Minute
+	paceMax         = 6 * time.Hour
 )
 
 // Parallel is how many folders sync at once.
@@ -56,14 +57,10 @@ func (c Config) interval() time.Duration {
 	return time.Duration(max(60, c.SyncIntervalSeconds)) * time.Second
 }
 
-// pacedInterval: a folder whose last run took more than half the interval syncs on the timer
-// at most every min(2 × that run, 30 minutes, 3 × the interval), never more often than the
-// interval.
+// pacedInterval is the cooldown for a completed run. Long runs leave twice
+// their runtime for other activity, capped at six hours or the configured interval.
 func pacedInterval(lastDur, interval time.Duration) time.Duration {
-	if lastDur <= interval/2 {
-		return interval
-	}
-	return max(interval, min(2*lastDur, paceMax, 3*interval))
+	return max(interval, min(max(2*lastDur, interval), paceMax))
 }
 
 const pacedText = "syncs less often: large folder"
@@ -115,7 +112,7 @@ func (e *Engine) pacedOutLocked(f KeptFolder, now time.Time) bool {
 	iv := e.cfg.interval()
 	p := timerInterval(iv, rt.dur, e.liveCoversLocked(f))
 	slack := min(time.Minute, iv/10) // the timer ticks every interval: a run started just after a tick
-	return p > iv && now.Add(slack).Before(rt.start.Add(p))
+	return p > iv && now.Add(slack).Before(rt.start.Add(rt.dur).Add(p))
 }
 
 // scheduleNoteLocked is a synced folder's detail about how often it syncs ("" for none).
@@ -166,6 +163,9 @@ func (e *Engine) timerCheckLocked() {
 // startRunLocked syncs every kept folder (the timer, Sync Now: only nil), or the folders in
 // only (queued: kept meanwhile, live sync) first. The caller holds e.mu.
 func (e *Engine) startRunLocked(manual bool, only map[string]bool) {
+	if e.quitting {
+		return
+	}
 	now := time.Now()
 	var folders []KeptFolder
 	for _, f := range e.cfg.Kept {
@@ -195,7 +195,7 @@ func (e *Engine) startRunLocked(manual bool, only map[string]bool) {
 		e.startingKeys[f.Key()]++
 	}
 	e.busyLocked()
-	go func() {
+	e.workers.Go(func() {
 		reason := e.serverTooBusy()
 		e.mu.Lock()
 		e.starting--
@@ -225,7 +225,7 @@ func (e *Engine) startRunLocked(manual bool, only map[string]bool) {
 		if idle {
 			e.runsIdle()
 		}
-	}()
+	})
 }
 
 // enqueueLocked adds a folder to the waiting list, or merges it with its waiting entry.
@@ -316,7 +316,7 @@ func (e *Engine) dispatchLocked() {
 	for e.lanes < e.cfg.Parallel() && avail > 0 {
 		e.lanes++
 		avail--
-		go e.lane()
+		e.workers.Go(e.lane)
 	}
 	e.busyLocked()
 }
@@ -401,12 +401,12 @@ func (e *Engine) runsIdle() {
 		e.exclQ = e.exclQ[1:]
 		e.exclOn = true
 		e.busyLocked()
-		e.mu.Unlock()
-		e.notify()
-		go func() {
+		e.workers.Go(func() {
 			defer e.exclEnd()
 			body()
-		}()
+		})
+		e.mu.Unlock()
+		e.notify()
 		return
 	}
 	e.startQueuedLocked()
@@ -425,6 +425,10 @@ func (e *Engine) exclusive(body func()) error {
 // exclusiveQ is exclusive that also says whether body had to wait (it runs later, on its own).
 func (e *Engine) exclusiveQ(body func()) (queued bool, err error) {
 	e.mu.Lock()
+	if e.quitting {
+		e.mu.Unlock()
+		return false, errors.New("OpenCloud Bar is shutting down")
+	}
 	if e.exclOn || len(e.exclQ) > 0 {
 		e.mu.Unlock()
 		return false, fmt.Errorf("another action is waiting for the running sync; try again when it finishes")
@@ -437,11 +441,11 @@ func (e *Engine) exclusiveQ(body func()) (queued bool, err error) {
 	}
 	e.exclOn = true
 	e.busyLocked()
-	e.mu.Unlock()
-	go func() {
+	e.workers.Go(func() {
 		defer e.exclEnd()
 		body()
-	}()
+	})
+	e.mu.Unlock()
 	return false, nil
 }
 
@@ -506,9 +510,14 @@ func (e *Engine) activitySummaryLocked() string {
 
 // noteRunLocked records a run's times (pacing) and says when a folder syncs less often.
 func (e *Engine) noteRunLocked(f KeptFolder, start time.Time, ok bool) {
+	if !ok {
+		// Retry on the normal schedule after a failed or interrupted run.
+		e.runTimes[f.Key()] = runTimes{start: time.Now()}
+		return
+	}
 	dur := time.Since(start)
 	e.runTimes[f.Key()] = runTimes{start: start, dur: dur}
-	if s := e.status[f.Key()]; s != nil && ok && s.State == StOK {
+	if s := e.status[f.Key()]; s != nil && s.State == StOK {
 		// Only our own note is replaced: another detail set on success stays.
 		if e.noteSet == nil {
 			e.noteSet = map[string]string{}

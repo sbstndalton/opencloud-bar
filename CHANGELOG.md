@@ -4,6 +4,21 @@ All notable changes to OpenCloud Bar. The format follows [Keep a Changelog](http
 
 The release workflow copies the section for a tag into that tag's GitHub release, so every version heading must stay in the form `## [X.Y.Z] - date`.
 
+## [2.7.4] - 2026-12-11
+
+### Fixed
+- **Large folders no longer loop back-to-back or get killed mid-transfer.** Pacing cooldown is now measured from when a sync finishes (`end + min(max(2×dur, interval), 6h)`), failed runs no longer inflate cooldown to hours, and the flat 3-hour wall-clock timeout is replaced with a 30-minute inactivity watchdog (tracking transfers, checks, server-side ops, and `Listed N` progress) plus a 12-hour hard cap. Mac and Windows/Linux.
+- **Safer bisync deletion guards, excludes transitions, and Recent Changes accounting.** Bisync now uses `--max-delete 25`, `--color NEVER`, and configurable `--transfers` (1–16, default 4) / `--checkers` (1–32, default 12) on both platforms. Failed pre-change old-filter syncs preserve the existing filters instead of triggering an automatic `--resync` merge; the reserved backups exclusion stays protected even with `!` filter rules; remote listing checks fail closed with a distinct transient-error message; and Recent Changes counts completed `: Copied (` / `: Deleted` operations rather than queued lines.
+- **Parallel Repair listing checks.** Local and remote `rclone lsjson` listings now run concurrently with `--checkers`, `--color NEVER`, a 3-hour cap, and immediate sibling cancellation + descriptor cleanup on error.
+- **Readable OAuth errors and quieter 5xx handling.** macOS `Auth.OAuthError` now conforms to `LocalizedError`; token-refresh and server-notification failures use exponential backoff with deduplicated logging, validate `ocs.meta`, and distinguish real sign-outs from transient 502s.
+- **Security and cross-process auth hardening.** All bearer-authenticated API calls use no-redirect HTTP clients; browser links validate `https` (or loopback `http`); `sshHost` rejects leading `-`/whitespace and passes `--`; filter lines reject control characters; macOS uses kernel `flock` for auth locking and private `0600`/`0700` app-owned files; Go serializes `storeSignIn`/`logout` cross-process, clears stale keyring entries before atomic `0600` fallback, and strictly parses `settings-window` URLs with `url.Parse`.
+- **macOS reliability and UX.** Fixed an FSEvents `FolderEventStream` use-after-free, switched NFS mount options to `locallocks` (without `nolocks`), picked `rcPort` dynamically, added **Stop Current Sync** (idempotent single-SIGINT with 95s cleanup grace), surfaced a menu hint when notifications are denied, fixed `countUnsyncedFiles` (`--filter-from`), fixed `LogsPage` severity coloring on `INFO` lines, fixed `KeepSize` XML digit parsing and `ConflictsPage` row IDs, and made `scripts/install.sh` abort rather than force-kill if the user cancels quit.
+- **Windows, Linux, and web Settings UI fixes.** Windows folder mounts no longer pass `--network-mode` (drive letters only); daemon shutdown keeps the control API alive until `Engine.Shutdown()` finishes and reaps stragglers; `Engine.Status()` probes ports/mounts outside the global mutex; `Unkeep` saves config before removing state and cleans `.conflicts.json`; `Reload` reconciles cache/volume/disable changes; tray re-shows drive items on re-enable; Settings UI preserves log selection, keeps Repair disabled during checks, drafts restored defaults, disables Sync Now when signed out, and stops polling on HTTP 401; systemd units use `KillMode=mixed`; and Windows uninstall removes only exact PATH components.
+
+### Added
+- macOS Settings now exposes configurable **files moved at once** (`transfers`) and **files checked at once** (`checkers`), matching Windows/Linux.
+- Comprehensive Go regression tests (`cross/council_test.go`, `cross/council_unix_test.go`) and macOS `--self-check` cases covering pacing, watchdog progress, filters, changes parsing, server notes, auth locking, redirects, Windows mount args, and shutdown ordering.
+
 ## [2.7.3] - 2026-12-01
 
 ### Fixed

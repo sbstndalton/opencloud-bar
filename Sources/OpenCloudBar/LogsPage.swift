@@ -51,6 +51,20 @@ struct LogTextView: NSViewRepresentable {
         return sv
     }
 
+    /// rclone's own severity comes first: "INFO  : x: Failed to read metadata: object not found"
+    /// is information, not an error. Lines without one (the app's log) fall back to keywords.
+    static func color(_ line: Substring) -> NSColor {
+        let sev = [("CRITICAL:", NSColor.systemRed), ("ERROR :", .systemRed), ("NOTICE:", .systemOrange),
+                   ("WARNING:", .systemOrange), ("INFO  :", .labelColor), ("DEBUG :", .labelColor)]
+        if let hit = sev.compactMap({ s, c in line.range(of: s).map { ($0.lowerBound, c) } }).min(by: { $0.0 < $1.0 }) {
+            return hit.1
+        }
+        let lower = line.lowercased()
+        if lower.contains("error") || lower.contains("failed") || lower.contains("critical") || lower.contains("fatal") { return .systemRed }
+        if lower.contains("warn") { return .systemOrange }
+        return .labelColor
+    }
+
     func updateNSView(_ sv: NSScrollView, context: Context) {
         let c = context.coordinator
         guard c.lastText != text || c.lastSource != sourceID, let tv = sv.documentView as? NSTextView else { return }
@@ -65,15 +79,7 @@ struct LogTextView: NSViewRepresentable {
         let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         let out = NSMutableAttributedString()
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let lower = line.lowercased()
-            let color: NSColor
-            if lower.contains("error") || lower.contains("failed") || lower.contains("critical") || lower.contains("fatal") {
-                color = .systemRed
-            } else if lower.contains("warn") || lower.contains("notice:") {
-                color = .systemOrange
-            } else {
-                color = .labelColor
-            }
+            let color = Self.color(line)
             out.append(NSAttributedString(string: String(line) + "\n", attributes: [.font: font, .foregroundColor: color]))
         }
         tv.textStorage?.setAttributedString(out)

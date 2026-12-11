@@ -40,7 +40,7 @@ enum ServerAPI {
         req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bearer { req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DavHistory.session.data(for: req)   // no redirects: the token stays with the server
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else { throw Failure.http(code) }
         guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.unreadable }

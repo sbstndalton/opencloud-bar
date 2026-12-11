@@ -59,10 +59,8 @@ const (
 )
 
 var (
-	reSynching   = regexp.MustCompile(`Synching Path1 "(.*)" with Path2 "(.*)"\s*$`)
-	reQueueCopy  = regexp.MustCompile(`- Path[12]\s+Queue copy to (Path[12])\s+- (.*?)\s*$`)
-	reQueueDel   = regexp.MustCompile(`- (Path[12])\s+Queue delete\s+- (.*?)\s*$`)
-	reCopied     = regexp.MustCompile(`INFO  : (.+): Copied \(`)
+	reChangeSide = regexp.MustCompile(`INFO\s+: - Path[12]\s+Do queued copies to\s+- (Path[12])\s*$`)
+	reChangeDone = regexp.MustCompile(`INFO\s+: (.+): (Copied \(.*\)|Deleted(?: \(.*\))?)\s*$`)
 	reChecks     = regexp.MustCompile(`Checks:\s+([0-9]+) / ([0-9]+)`)
 	reConflict   = regexp.MustCompile(conflictCopyRegex)
 	reANSI       = regexp.MustCompile("\x1b\\[[0-9;]*m")
@@ -79,14 +77,14 @@ func skipChange(p string) bool {
 // changeCollector reads bisync's output line by line (statsFilter.onLine) and keeps only what
 // Recent Changes records: at most bulkChanges events, and counts.
 type changeCollector struct {
-	mu           sync.Mutex
-	root1, root2 string
-	events       []Change
-	counts       map[string]int
-	copied       int
-	compared     int
-	wrote        []string // paths written here (downloads, deletions from OpenCloud): live sync
-	wroteOver    bool
+	mu          sync.Mutex
+	destination string
+	events      []Change
+	counts      map[string]int
+	copied      int
+	compared    int
+	wrote       []string // paths written here (downloads, deletions from OpenCloud): live sync
+	wroteOver   bool
 }
 
 func newChangeCollector() *changeCollector {
@@ -100,60 +98,54 @@ func (c *changeCollector) line(l string) {
 	l = strings.TrimRight(reANSI.ReplaceAllString(l, ""), "\r\n")
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if m := reSynching.FindStringSubmatch(l); m != nil {
-		c.root1, c.root2 = slash(m[1]), m[2]
+	if m := reChangeSide.FindStringSubmatch(l); m != nil {
+		c.destination = m[1]
+		return
+	}
+	if strings.HasSuffix(l, ": Updating listings") {
+		c.destination = ""
 		return
 	}
 	if m := reChecks.FindStringSubmatch(l); m != nil {
 		c.compared, _ = strconv.Atoi(m[2])
 		return
 	}
-	if m := reCopied.FindStringSubmatch(l); m != nil {
-		if !skipChange(slash(m[1])) {
-			c.copied++
-		}
+	m := reChangeDone.FindStringSubmatch(l)
+	if m == nil {
 		return
 	}
-	add := func(side, p, act string) {
-		root := c.root1
-		if side == "Path2" {
-			root = c.root2
+	path := slash(m[1])
+	if skipChange(path) {
+		return
+	}
+	copied := strings.HasPrefix(m[2], "Copied (")
+	if copied {
+		c.copied++
+	}
+	// Regular bisync runs one destination phase at a time. Completed result lines
+	// contain relative paths, so use the phase to recover direction.
+	if c.destination == "" {
+		return
+	}
+	action := actUploaded
+	switch {
+	case copied && c.destination == "Path1":
+		action = actDownloaded
+	case !copied && c.destination == "Path1":
+		action = actDeletedRemote
+	case !copied:
+		action = actDeletedHere
+	}
+	c.counts[action]++
+	if c.destination == "Path1" {
+		if len(c.wrote) < liveWroteCap {
+			c.wrote = append(c.wrote, path)
 		} else {
-			p = slash(p)
-		}
-		if root == "" || !strings.HasPrefix(p, root) {
-			return
-		}
-		p = strings.TrimPrefix(p, root)
-		if skipChange(p) {
-			return
-		}
-		c.counts[act]++
-		if act == actDownloaded || act == actDeletedRemote {
-			if len(c.wrote) < liveWroteCap {
-				c.wrote = append(c.wrote, p)
-			} else {
-				c.wroteOver = true
-			}
-		}
-		if len(c.events) < bulkChanges+1 {
-			c.events = append(c.events, Change{Path: p, Action: act})
+			c.wroteOver = true
 		}
 	}
-	if m := reQueueCopy.FindStringSubmatch(l); m != nil {
-		act := actUploaded
-		if m[1] == "Path1" {
-			act = actDownloaded
-		}
-		add(m[1], m[2], act)
-		return
-	}
-	if m := reQueueDel.FindStringSubmatch(l); m != nil {
-		act := actDeletedHere // removed from OpenCloud: it was deleted here
-		if m[1] == "Path1" {
-			act = actDeletedRemote
-		}
-		add(m[1], m[2], act)
+	if len(c.events) < bulkChanges+1 {
+		c.events = append(c.events, Change{Path: path, Action: action})
 	}
 }
 

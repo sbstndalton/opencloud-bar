@@ -71,7 +71,7 @@ func TestSafetyNetAndLargeFolderMath(t *testing.T) {
 		{30 * time.Second, true, 15 * time.Minute},
 		{4 * time.Minute, false, 8 * time.Minute},
 		{4 * time.Minute, true, 15 * time.Minute},
-		{20 * time.Minute, true, 15 * time.Minute},
+		{20 * time.Minute, true, 40 * time.Minute},
 	} {
 		if got := timerInterval(iv, c.dur, c.live); got != c.want {
 			t.Errorf("timerInterval(%v, %v, %v) = %v, want %v", iv, c.dur, c.live, got, c.want)

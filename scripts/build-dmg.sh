@@ -4,6 +4,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # rclone ships one build per architecture; join them so the app runs on Apple silicon and Intel.
 RCLONE_DIR="$(mktemp -d)"
+STAGE=""
+cleanup() { rm -rf "$RCLONE_DIR"; [ -n "$STAGE" ] && rm -rf "$STAGE"; return 0; }
+trap cleanup EXIT
 ./scripts/fetch-rclone.sh osx arm64 "$RCLONE_DIR/arm64"
 ./scripts/fetch-rclone.sh osx amd64 "$RCLONE_DIR/amd64"
 lipo -create "$RCLONE_DIR/arm64/rclone" "$RCLONE_DIR/amd64/rclone" -output "$RCLONE_DIR/rclone"

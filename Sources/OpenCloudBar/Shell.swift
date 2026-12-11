@@ -195,7 +195,8 @@ final class LogStream: @unchecked Sendable {
     private func open() {
         let fm = FileManager.default
         if let s = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, s > Self.max { rotate() }
-        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil) }
+        if !fm.fileExists(atPath: url.path) { fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
+        chmod(url.path, 0o600)
         handle = try? FileHandle(forWritingTo: url)
         size = Int((try? handle?.seekToEnd()) ?? 0)
     }
@@ -227,24 +228,37 @@ final class Flag: @unchecked Sendable {
 }
 
 enum Log {
+    /// One writer at a time (tasks, rclone callbacks and the main thread all log), so lines
+    /// never interleave and a rotation never races an append. The formatter is reused under it.
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static let stamper = ISO8601DateFormatter()
+
     static func url(_ name: String) -> URL {
-        try? FileManager.default.createDirectory(at: Config.logURL, withIntermediateDirectories: true)
+        Config.makePrivateDir(Config.logURL)
         return Config.logURL.appendingPathComponent(name)
     }
 
     static func append(_ text: String, to url: URL) {
         guard !text.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        appendLocked(text, to: url)
+    }
+
+    private static func appendLocked(_ text: String, to url: URL) {
         rotate(url)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            fm.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
         if let h = try? FileHandle(forWritingTo: url) {
             h.seekToEndOfFile(); h.write(Data(text.utf8)); try? h.close()
-        } else {
-            try? Data(text.utf8).write(to: url)
         }
     }
 
     static func line(_ text: String, to name: String = "app.log") {
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        append("\(stamp) \(text)\n", to: url(name))
+        let u = url(name)
+        lock.lock(); defer { lock.unlock() }
+        appendLocked("\(stamper.string(from: Date())) \(text)\n", to: u)
     }
 
     /// Keep logs under ~5 MB by moving a full log to .1.

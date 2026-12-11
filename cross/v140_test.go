@@ -30,7 +30,21 @@ const bisyncOut = "2026/11/15 16:55:06 INFO  : Synching Path1 \"/home/sam/OpenCl
 	"2026/11/15 16:55:06 INFO  : - Path2    Queue copy to Path1       - /home/sam/OpenCloud/Docs/fromb.txt\n" +
 	"2026/11/15 16:55:06 INFO  : - Path2    Queue copy to Path1       - /home/sam/OpenCloud/Docs/report.conflict1.docx\n" +
 	"2026/11/15 16:55:06 INFO  : - Path1    Queue copy to Path2       - :webdav{1sYgV}:Docs/.opencloud-bar-backups/x/y.txt\n" +
+	"2026/11/15 16:55:06 INFO  : - Path1    Queue copy to Path2       - :webdav{1sYgV}:Docs/never-copied.txt\n" +
+	"2026/11/15 16:55:06 INFO  : - Path2    Queue delete              - :webdav{1sYgV}:Docs/never-deleted.txt\n" +
+	"2026/11/15 16:55:06 INFO  : - Path2    Do queued copies to        - Path1\n" +
 	"2026/11/15 16:55:06 INFO  : fromb.txt: Copied (server-side copy)\n" +
+	"2026/11/15 16:55:06 INFO  : report.conflict1.docx: Copied (new)\n" +
+	"2026/11/15 16:55:06 INFO  : del.txt: Deleted\n" +
+	"2026/11/15 16:55:06 INFO  : - Path1    Do queued copies to        - Path2\n" +
+	"2026/11/15 16:55:06 INFO  : keep.txt: Copied (replaced existing)\n" +
+	"2026/11/15 16:55:06 INFO  : new file.txt: Copied (new)\n" +
+	"2026/11/15 16:55:06 INFO  : sub/renamed.txt: Copied (new)\n" +
+	"2026/11/15 16:55:06 INFO  : a/moved.pdf: Copied (new)\n" +
+	"2026/11/15 16:55:06 INFO  : .opencloud-bar-backups/x/y.txt: Copied (new)\n" +
+	"2026/11/15 16:55:06 INFO  : old.txt: Deleted\n" +
+	"2026/11/15 16:55:06 INFO  : sub/s.txt: Deleted\n" +
+	"2026/11/15 16:55:06 INFO  : b/moved.pdf: Deleted\n" +
 	"2026/11/15 16:55:06 INFO  : Bisync successful\n"
 
 func TestParseChanges(t *testing.T) {
@@ -46,15 +60,15 @@ func TestParseChanges(t *testing.T) {
 	}
 	// No rename guessing: a delete stays a delete (Docs/b/moved.pdf could be another file).
 	want := []string{
+		"downloaded: fromb.txt",
+		"deleted in OpenCloud: del.txt",
 		"uploaded: keep.txt",
 		"uploaded: new file.txt",
-		"deleted here: old.txt",
 		"uploaded: sub/renamed.txt",
-		"deleted here: sub/s.txt",
 		"uploaded: a/moved.pdf",
+		"deleted here: old.txt",
+		"deleted here: sub/s.txt",
 		"deleted here: b/moved.pdf",
-		"deleted in OpenCloud: del.txt",
-		"downloaded: fromb.txt",
 	}
 	if strings.Join(lines, "\n") != strings.Join(want, "\n") {
 		t.Errorf("got:\n%s\nwant:\n%s", strings.Join(lines, "\n"), strings.Join(want, "\n"))
@@ -213,11 +227,12 @@ func TestShareLinkChecks(t *testing.T) {
 func TestBulkSyncIsOneSummary(t *testing.T) {
 	f := KeptFolder{Path: "Photos", StateName: "p"}
 	c := newChangeCollector()
-	c.line("INFO  : Synching Path1 \"/x/Photos/\" with Path2 \":webdav{a}:Photos/\"")
+	c.line("INFO  : - Path1    Do queued copies to        - Path2")
 	for i := 0; i < 5000; i++ {
-		c.line(fmt.Sprintf("INFO  : - Path1    Queue copy to Path2       - :webdav{a}:Photos/img%d.jpg", i))
+		c.line(fmt.Sprintf("INFO  : img%d.jpg: Copied (new)", i))
 	}
-	c.line("INFO  : - Path1    Queue delete              - /x/Photos/gone.jpg")
+	c.line("INFO  : - Path2    Do queued copies to        - Path1")
+	c.line("INFO  : gone.jpg: Deleted")
 	if len(c.events) > bulkChanges+1 {
 		t.Errorf("kept %d events", len(c.events))
 	}
@@ -229,9 +244,9 @@ func TestBulkSyncIsOneSummary(t *testing.T) {
 
 // Windows: rclone writes this computer's paths with backslashes.
 func TestChangesWindowsPaths(t *testing.T) {
-	out := "INFO  : Synching Path1 \"C:\\Users\\sam\\OpenCloud\\Docs\\\" with Path2 \":webdav{a}:Docs/\"\n" +
-		"INFO  : - Path2    Queue copy to Path1       - C:\\Users\\sam\\OpenCloud\\Docs\\sub\\a.txt\n" +
-		"INFO  : - Path2    Queue copy to Path1       - C:\\Users\\sam\\OpenCloud\\Docs\\.opencloud-bar-backups\\x\n"
+	out := "INFO  : - Path2    Do queued copies to        - Path1\n" +
+		`INFO  : sub\a.txt: Copied (new)` + "\n" +
+		`INFO  : .opencloud-bar-backups\x: Copied (new)` + "\n"
 	got := parseChanges(out, "sync", KeptFolder{Path: "Docs"}, time.Now())
 	if len(got) != 1 || got[0].Path != "sub/a.txt" || got[0].Action != actDownloaded {
 		t.Errorf("windows: %+v", got)

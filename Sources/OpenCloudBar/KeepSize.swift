@@ -34,9 +34,11 @@ enum KeepSize {
     /// property is an empty element).
     static func parseSize(_ data: Data) -> Int64? {
         let text = String(decoding: data.prefix(1 << 20), as: UTF8.self)
-        guard let r = text.range(of: #"<(?:[A-Za-z0-9]+:)?size>\s*([0-9]+)\s*</"#, options: .regularExpression) else { return nil }
-        let digits = text[r].filter(\.isNumber)
-        return Int64(digits)
+        // Only the element's own digits: a namespace prefix may hold digits too (<ns0:size>).
+        guard let re = try? NSRegularExpression(pattern: #"<(?:[A-Za-z0-9]+:)?size>\s*([0-9]+)\s*</"#),
+              let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              let r = Range(m.range(at: 1), in: text) else { return nil }
+        return Int64(text[r])
     }
 
     static let body = #"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:size/></d:prop></d:propfind>"#
@@ -96,6 +98,7 @@ enum KeepSize {
         }
         let ok = #"<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/dav/x/</d:href><d:propstat><d:prop><oc:size>123456789012</oc:size></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
         precondition(parseSize(Data(ok.utf8)) == 123456789012, "KeepSize self-check: size")
+        precondition(parseSize(Data(ok.replacingOccurrences(of: "oc:size", with: "ns0:size").utf8)) == 123456789012, "KeepSize self-check: prefix digits")
         let none = #"<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:propstat><d:prop><oc:size/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#
         for bad in [none, "", "<<<", ok.replacingOccurrences(of: "123456789012", with: "lots"), ok.replacingOccurrences(of: "123456789012", with: "-5")] {
             precondition(parseSize(Data(bad.utf8)) == nil, "KeepSize self-check: accepted \(bad.prefix(30))")

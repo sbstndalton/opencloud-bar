@@ -75,6 +75,9 @@ func checkFilters(name string, in []string) ([]string, error) {
 	if len(in) > 1000 {
 		return nil, fmt.Errorf("%s has too many lines", name)
 	}
+	if err := validateFilterLines(name, in); err != nil {
+		return nil, err
+	}
 	for _, l := range in {
 		l = strings.TrimSpace(l)
 		if l == "" {
@@ -101,9 +104,9 @@ func (p configPatch) validate(next Config, current Config) error {
 	}
 	for _, err := range []error{
 		in("Sync interval", p.SyncIntervalSeconds, 60, 7*24*3600),
-		in("Transfers", p.Transfers, 1, 32),
+		in("Transfers", p.Transfers, 1, maxTransfers),
 		in("Folders synced at once", p.SyncParallel, 1, maxParallel),
-		in("Checkers", p.Checkers, 1, 64),
+		in("Checkers", p.Checkers, 1, maxCheckers),
 		in("Memory limit", p.MinServerAvailableMiB, 0, 1<<22),
 		in("Server port", p.ServerPort, 1, 65535),
 		in("Local port", p.LocalPort, 1024, 65000), // the control port is this +101
@@ -125,9 +128,8 @@ func (p configPatch) validate(next Config, current Config) error {
 		}
 	}
 	if p.SSHHost != nil {
-		h := *p.SSHHost
-		if strings.HasPrefix(h, "-") || strings.ContainsAny(h, " \t'\"") {
-			return errors.New("SSH host can't start with - or contain spaces or quotes")
+		if err := sshHostProblem(*p.SSHHost); err != nil {
+			return err
 		}
 	}
 	if p.MountPoint != nil && strings.TrimSpace(*p.MountPoint) == "" {
@@ -359,6 +361,7 @@ func applyConfigPatch(p configPatch) (restartPort bool, err error) {
 	if err := p.validate(next, current); err != nil {
 		return false, err
 	}
+	next.clampSyncConcurrency()
 	if err := next.Validate(); err != nil {
 		return false, err
 	}

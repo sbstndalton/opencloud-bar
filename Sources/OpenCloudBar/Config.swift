@@ -163,6 +163,13 @@ struct Config: Codable {
     /// Folders synced at once, 1–4; nil: 2.
     var syncParallel: Int?
     var parallel: Int { min(max(syncParallel ?? 2, 1), 4) }
+    /// rclone --transfers for a kept folder's sync (files moved at once), 1–16; nil: 4.
+    var transfers: Int?
+    var syncTransfers: Int { min(max(transfers ?? 4, 1), 16) }
+    /// rclone --checkers for a kept folder's sync and listings (WebDAV listings at once), 1–32;
+    /// nil: 12. More makes large folders' listings faster.
+    var checkers: Int?
+    var syncCheckers: Int { min(max(checkers ?? 12, 1), 32) }
     var commonFilters: [String] = [
         "- *.tmp", "- .*.bundle.tmp", "- *~", "- .DS_Store", "- ._*", "- Thumbs.db",
         "- .sync_*.db", "- .sync_*.db-*", "- .OpenCloudSync.log", "- .owncloudsync.log",
@@ -235,6 +242,8 @@ struct Config: Codable {
         bwLimitDown = try c.decodeIfPresent(String.self, forKey: .bwLimitDown)?.trimmingCharacters(in: .whitespaces).uppercased()
         liveSync = (try? c.decodeIfPresent(Bool.self, forKey: .liveSync)) ?? nil   // nil: on (2.0)
         syncParallel = (try? c.decodeIfPresent(Int.self, forKey: .syncParallel)).flatMap { $0 }.map { min(max($0, 1), 4) }
+        transfers = (try? c.decodeIfPresent(Int.self, forKey: .transfers)).flatMap { $0 }.map { min(max($0, 1), 16) }
+        checkers = (try? c.decodeIfPresent(Int.self, forKey: .checkers)).flatMap { $0 }.map { min(max($0, 1), 32) }
     }
 
     /// Why a bandwidth limit isn't valid (nil if fine; empty is no limit).
@@ -303,11 +312,49 @@ struct Config: Codable {
         if let v = webdavVendor, v.contains(where: { "',: ".contains($0) }) { return "webdavVendor isn't a valid rclone vendor name" }
         if let a = auth, a != "oidc" && a != "rclone" { return "auth must be \"oidc\" or \"rclone\", not “\(a)”" }
         if tunnel && sshHost.isEmpty { return "useTunnel needs sshHost" }
+        // ssh would read a leading "-" as an option (-oProxyCommand=…), whatever "--" comes before.
+        if sshHost.hasPrefix("-") || sshHost.unicodeScalars.contains(where: {
+            CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+        }) {
+            return "sshHost can't start with “-” or contain spaces or control characters"
+        }
+        for f in kept {
+            if let p = Config.filterProblem(f.extraFilters) { return "kept folder “\(f.path)”: excludes \(p)" }
+        }
+        if let p = Config.filterProblem(commonFilters) { return "excludes for all folders \(p)" }
         if !(1...65535).contains(serverPort) { return "serverPort must be 1–65535" }
         if !(1...65535).contains(localPort) { return "localPort must be 1–65535" }
         if let p = Config.bwLimitProblem("bwLimitUp", bwLimitUp ?? "") { return p }
         if let p = Config.bwLimitProblem("bwLimitDown", bwLimitDown ?? "") { return p }
         return nil
+    }
+
+    /// Filter rules are written one per line to rclone's filters file: a rule holding a line
+    /// break or another control character would become other rules there. nil if fine.
+    static func filterProblem(_ rules: [String]) -> String? {
+        for r in rules where r.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) {
+            return "can't contain line breaks or control characters (“\(r.prefix(40))”)"
+        }
+        return nil
+    }
+
+    /// A folder only you can open (0700), made if missing. An existing folder's permissions are
+    /// tightened only when it is one of the app's own default folders (support, logs, default
+    /// state) and not a symlink: a user-chosen state folder elsewhere is left as the user set it.
+    static func makePrivateDir(_ url: URL) {
+        let fm = FileManager.default
+        let path = url.path
+        var st = stat()
+        if lstat(path, &st) != 0 {
+            try? fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            chmod(path, 0o700)
+            return
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else { return }
+        let std = { (u: URL) in u.standardizedFileURL.path }
+        let owned = [supportURL, logURL, Config().stateURL].map(std)
+        guard owned.contains(std(url)), (st.st_mode & 0o777) != 0o700 else { return }
+        chmod(path, 0o700)
     }
 
     /// localRoot / mountPoint: a full path (or ~/…), not the disk root, no "..", no control
@@ -346,7 +393,6 @@ struct Config: Codable {
     /// Not in ~/Library/Caches: files written to the drive wait here until uploaded,
     /// and macOS may purge Caches under disk pressure.
     var cacheURL: URL { Config.supportURL.appendingPathComponent("vfs-cache") }
-    var rcPort: Int { localPort + 100 }
     /// rclone remote for the space root. Legacy: the named remote (credentials in rclone.conf).
     /// OIDC: an on-the-fly webdav remote; the bearer token comes from the environment (AppModel).
     /// The kept folder's copy on this Mac: <localRoot>/<path>, or <localRoot>/<space name>/<path>.
@@ -457,11 +503,12 @@ struct Config: Codable {
         obj["auth"] = "oidc"
         obj["davPath"] = davPath(for: username)
         if ((obj["sshHost"] as? String) ?? "").isEmpty { obj["useTunnel"] = false }
-        try FileManager.default.createDirectory(at: supportURL, withIntermediateDirectories: true)
+        makePrivateDir(supportURL)
         let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         let tmp = fileURL.appendingPathExtension("tmp")
         FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
         _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
+        chmod(fileURL.path, 0o600)
     }
 
     func save() { try? write() }
@@ -469,7 +516,7 @@ struct Config: Codable {
     /// Writes config.json. Keys this version doesn't know about (the Go app's extra settings,
     /// for example `mountEnabled` or `kept[].localPath`) are kept as they are in the file.
     func write() throws {
-        try FileManager.default.createDirectory(at: Config.supportURL, withIntermediateDirectories: true)
+        Config.makePrivateDir(Config.supportURL)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var data = try enc.encode(self)
@@ -495,7 +542,7 @@ struct Config: Codable {
             var merged = old
             // Optional settings this app owns are left out of the encoding when nil; drop them
             // from the old file too, so clearing one actually removes it.
-            for k in ["serverURL", "auth", "useTunnel", "webdavVendor", "bwLimitUp", "bwLimitDown", "liveSync", "syncParallel", "pausedUntil"] { merged.removeValue(forKey: k) }
+            for k in ["serverURL", "auth", "useTunnel", "webdavVendor", "bwLimitUp", "bwLimitDown", "liveSync", "syncParallel", "transfers", "checkers", "pausedUntil"] { merged.removeValue(forKey: k) }
             let oldKept = (old["kept"] as? [[String: Any]]) ?? []
             if let newKept = new["kept"] as? [[String: Any]] {
                 new["kept"] = newKept.map { entry -> [String: Any] in
@@ -510,6 +557,16 @@ struct Config: Codable {
             merged.merge(new) { _, n in n }
             data = try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         }
-        try data.write(to: Config.fileURL, options: .atomic)
+        // A private temporary file, then one rename: never half written, never readable by others.
+        let tmp = Config.fileURL.appendingPathExtension("tmp-\(getpid())")
+        try? FileManager.default.removeItem(at: tmp)
+        guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw AuthError.message("Couldn't write the settings file")
+        }
+        guard rename(tmp.path, Config.fileURL.path) == 0 else {
+            try? FileManager.default.removeItem(at: tmp)
+            throw AuthError.message("Couldn't replace the settings file (\(String(cString: strerror(errno))))")
+        }
+        chmod(Config.fileURL.path, 0o600)   // it can name the server and the account
     }
 }

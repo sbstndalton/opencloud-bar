@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -21,8 +22,6 @@ func mountCommand() string {
 	}
 	return "mount"
 }
-
-func mountExtraArgs() []string { return nil }
 
 // mountProblem says why the drive can't start, or "" (Windows checks for WinFsp).
 func mountProblem() string { return "" }
@@ -70,13 +69,15 @@ func unescapeMount(s string) string {
 }
 
 func unmountOS(target string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "darwin" {
-		cmd = exec.Command("/usr/sbin/diskutil", "unmount", target)
+		cmd = exec.CommandContext(ctx, "/usr/sbin/diskutil", "unmount", target)
 	} else {
-		cmd = exec.Command("fusermount3", "-u", target)
+		cmd = exec.CommandContext(ctx, "fusermount3", "-u", target)
 		if _, err := exec.LookPath("fusermount3"); err != nil {
-			cmd = exec.Command("fusermount", "-u", target)
+			cmd = exec.CommandContext(ctx, "fusermount", "-u", target)
 		}
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {

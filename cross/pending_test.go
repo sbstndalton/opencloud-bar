@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -167,8 +168,9 @@ func TestPendingWithRealRclone(t *testing.T) {
 	}
 	last1, err1 := readListingFile(p1)
 	last2, err2 := readListingFile(p2)
-	now1, err3 := listNow(cfg, filters, a)
-	now2, err4 := listNow(cfg, filters, b)
+	e := &Engine{}
+	now1, err3 := e.listNow(context.Background(), cfg, filters, a)
+	now2, err4 := e.listNow(context.Background(), cfg, filters, b)
 	for _, err := range []error{err1, err2, err3, err4} {
 		if err != nil {
 			t.Fatal(err)

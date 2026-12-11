@@ -45,6 +45,7 @@ enum Launcher {
         KeepSize.selfCheck()
         ServerNotes.selfCheck()
         Pending.selfCheck()
+        Changes.selfCheck()
         if CommandLine.arguments.contains("--self-check") { print("self-check ok"); exit(0) }
         #endif
         guard SingleInstance.claim() else {
@@ -155,6 +156,9 @@ struct MenuContent: View {
         Button("Sync Now") { model.syncNow() }
             .disabled(model.needsSignIn || model.config.paused)
             .keyboardShortcut("s")
+        if model.syncing {
+            Button("Stop Current Sync") { model.stopCurrentSync() }
+        }
         if model.config.paused {
             Button("Resume Syncing") { model.setPaused(false) }
                 .disabled(!model.config.isConfigured || model.configError != nil)
@@ -165,6 +169,9 @@ struct MenuContent: View {
                 Button("Until I Resume") { model.setPaused(true) }
             }
             .disabled(!model.config.isConfigured || model.configError != nil)
+        }
+        if model.config.notifications, model.notificationsDenied {
+            Button("Notifications are off — Open System Settings…") { model.openNotificationSettings() }
         }
         Button("Settings…") { model.openSettings() }
             .keyboardShortcut(",")

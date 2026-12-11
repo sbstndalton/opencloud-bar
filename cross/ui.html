@@ -82,6 +82,16 @@ let S = null;            // last /ui/api/state
 let section = "folders";
 let selected = null;     // selected folder path
 let timers = [];
+let gotoTimer;
+let sessionExpired = false;
+const repairChecking = new Set();
+function clearPageTimers() {
+  timers.forEach(clearInterval);
+  timers = [];
+}
+function pollPage(fn, ms) {
+  if (!sessionExpired) timers.push(setInterval(fn, ms));
+}
 let render = 0;          // bumps on every section render so stale async results are dropped
 
 function h(tag, attrs, ...kids) {
@@ -145,7 +155,13 @@ async function api(method, path, body) {
   try { resp = await fetch("/ui/api/" + path, opt); } catch (e) { throw new Error("OpenCloud Bar isn't answering. Is it still running?"); }
   let data = {};
   try { data = await resp.json(); } catch (e) { /* empty */ }
-  if (resp.status === 401) { banner("This page's sign-in ended. Choose Settings… in the OpenCloud Bar menu to open it again."); throw new Error("not signed in"); }
+  if (resp.status === 401) {
+    sessionExpired = true;
+    clearPageTimers();
+    clearInterval(gotoTimer);
+    banner("This page's sign-in ended. Choose Settings… in the OpenCloud Bar menu to open it again.");
+    throw new Error("not signed in");
+  }
   if (!resp.ok || data.error) { const err = new Error(data.error || ("Error " + resp.status)); err.data = data; throw err; }
   return data;
 }
@@ -203,7 +219,7 @@ function ago(iso) {
 function deletionPrompt(side) {
   const where = side === "on this computer" ? "on this computer" : side === "in OpenCloud" ? "in OpenCloud" : "on one side";
   const other = side === "on this computer" ? "OpenCloud" : side === "in OpenCloud" ? "this computer" : "the other side";
-  return "More than half of this folder's files were deleted " + where + ". If that was on purpose, the deletion will be applied to " + other + " too.";
+  return "A deletion exceeded the 25% safety limit " + where + ". If that was on purpose, the deletion will be applied to " + other + " too.";
 }
 // triggerText: what started the sync that made a change.
 function triggerText(t) {
@@ -220,7 +236,7 @@ function stateLook(f) {
     case "skipped": return ["warn", "Skipped", f.detail || ""];
     case "failed": return ["bad", "Sync failed", f.detail || ""];
     case "needs-repair": return ["bad", "Needs repair", f.detail || ""];
-    case "large-deletion": return ["warn", "Large deletion blocked", "More than half of the files were deleted " + (f.detail || "on one side") + ". Check, then allow it or restore the files."];
+    case "large-deletion": return ["warn", "Large deletion blocked", "A deletion exceeded the 25% safety limit " + (f.detail || "on one side") + ". Check, then allow it or restore the files."];
   }
   return ["", "Waiting", ""];
 }
@@ -236,7 +252,7 @@ function buildNav() {
 }
 function go(id, focus) {
   section = id; location.hash = id;
-  timers.forEach(clearInterval); timers = [];
+  clearPageTimers();
   render++;
   buildNav();
   const main = document.getElementById("main");
@@ -298,7 +314,7 @@ function folders(main) {
   header(main, "Folders");
   main.append(h("div", { id: "folders-body" }));
   drawFolders();
-  timers.push(setInterval(refreshState, 3000));
+  pollPage(refreshState, 3000);
 }
 function drawFolders() {
   const body = document.getElementById("folders-body");
@@ -307,7 +323,7 @@ function drawFolders() {
   const list = S.folders;
   const bar = h("div", { class: "row" },
     h("button", { class: "btn primary", disabled: !S.config.configured || S.status.signedOut, onclick: keepFolder }, "Keep a Folder…"),
-    h("button", { class: "btn", disabled: busy || !S.config.configured || S.status.paused, onclick: () => act(() => post("sync"), "Sync started") }, "Sync Now"),
+    h("button", { class: "btn", disabled: busy || !S.config.configured || S.status.signedOut || S.status.paused, onclick: () => act(() => post("sync"), "Sync started") }, "Sync Now"),
     h("button", { class: "btn", disabled: !S.config.configured, onclick: () => setPaused(!S.status.paused) }, S.status.paused ? "Resume Syncing" : "Pause Syncing"),
     h("button", { class: "btn", disabled: !S.config.serverURL, onclick: () => act(() => post("open", { kind: "web" })) }, "Open OpenCloud in Browser"));
   const tbl = h("table", { "aria-label": "Kept folders" }, h("thead", {}, h("tr", {}, h("th", { text: "Name" }), h("th", { text: "On this computer" }), h("th", { text: "Status" }), h("th", { text: "Last synced" }))),
@@ -361,25 +377,32 @@ function folderDetail(f) {
   const acts = [
     h("button", { class: "btn", onclick: () => act(() => post("open", { kind: "folder", path: f.path })) }, "Open Folder"),
     h("button", { class: "btn", disabled: !S.config.serverURL, "aria-label": "Open " + f.name + " in OpenCloud in the browser", onclick: () => act(() => post("open", { kind: "item-web", folder: f.path, path: "" })) }, "Open in Browser"),
-    h("button", { class: "btn", disabled: !S.config.configured || S.status.paused || f.state === "syncing" || !!f.queued,
+    h("button", { class: "btn", disabled: !S.config.configured || S.status.signedOut || S.status.paused || f.state === "syncing" || !!f.queued,
       onclick: () => act(() => post("sync", { path: f.path }), "Sync started") }, "Sync Now")];
-  if (f.state === "needs-repair") acts.push(h("button", { class: "btn", onclick: async (ev) => {
-    const btn = ev.currentTarget;
-    const intro = "Repair " + f.name + "?\n\nThis merges this computer's copy with OpenCloud. For each file the newer copy wins; the older copies are kept in the backups (.opencloud-bar-backups in OpenCloud, and on this computer).";
-    // What a merge would bring back: files deleted on one side since the last good sync.
-    let chk = { checked: false };
-    btn.disabled = true; toast("Checking for deleted files…");
-    try { chk = await get("repair-check?path=" + encodeURIComponent(f.path)); } catch (e) { chk = { checked: false, error: e.message }; }
-    btn.disabled = false;
-    let keep = false;
-    if (chk.checked && chk.count > 0) {
-      keep = confirm(intro + "\n\n" + chk.text + ".\n\nOK: keep them deleted (they are moved to the backups first, then the folder is merged).\nCancel: decide whether they may come back.");
-      if (!keep && !confirm("Repair " + f.name + " and let the " + chk.count + " deleted file(s) come back?")) return;
-    } else {
-      const note = chk.checked ? "No deleted files will come back." : "Couldn't check for deleted files" + (chk.error ? " (" + chk.error + ")" : "") + ": files deleted since the last good sync may come back.";
-      if (!confirm(intro + "\n\n" + note)) return;
+  if (f.state === "needs-repair") acts.push(h("button", { class: "btn", disabled: repairChecking.has(f.path), onclick: async () => {
+    if (repairChecking.has(f.path)) return;
+    repairChecking.add(f.path);
+    drawFolders();
+    try {
+      const intro = "Repair " + f.name + "?\n\nThis merges this computer's copy with OpenCloud. For each file the newer copy wins; the older copies are kept in the backups (.opencloud-bar-backups in OpenCloud, and on this computer).";
+      // What a merge would bring back: files deleted on one side since the last good sync.
+      let chk;
+      toast("Checking for deleted files…");
+      try { chk = await get("repair-check?path=" + encodeURIComponent(f.path)); } catch (e) { chk = { checked: false, error: e.message }; }
+      if (sessionExpired) return;
+      let keep = false;
+      if (chk.checked && chk.count > 0) {
+        keep = confirm(intro + "\n\n" + chk.text + ".\n\nOK: keep them deleted (they are moved to the backups first, then the folder is merged).\nCancel: decide whether they may come back.");
+        if (!keep && !confirm("Repair " + f.name + " and let the " + chk.count + " deleted file(s) come back?")) return;
+      } else {
+        const note = chk.checked ? "No deleted files will come back." : "Couldn't check for deleted files" + (chk.error ? " (" + chk.error + ")" : "") + ": files deleted since the last good sync may come back.";
+        if (!confirm(intro + "\n\n" + note)) return;
+      }
+      await act(() => post("repair", { path: f.path, keepDeleted: keep }), waits("Repair started"));
+    } finally {
+      repairChecking.delete(f.path);
+      if (section === "folders") drawFolders();
     }
-    act(() => post("repair", { path: f.path, keepDeleted: keep }), waits("Repair started"));
   } }, "Repair (Merge Both Sides)…"));
   if (f.state === "large-deletion") acts.push(h("button", { class: "btn", onclick: () => {
     if (confirm("Allow a large deletion in " + f.name + "?\n\n" + deletionPrompt(f.detail))) act(() => post("allow-delete", { path: f.path, side: f.detail || "", gen: f.blockGen || 0 }), waits("Started"));
@@ -693,7 +716,7 @@ async function activity(main, r) {
     draw();
   };
   await load();
-  timers.push(setInterval(load, 10000));
+  pollPage(load, 10000);
 }
 
 // ---- Transfers (what is moving now; read-only)
@@ -739,7 +762,7 @@ async function transfers(main, r) {
     keepFocus(body, () => body.replaceChildren(...parts));
   };
   await load();
-  timers.push(setInterval(load, 2000)); // go() clears these when another section opens; the server asks the drive at most every 5 s
+  pollPage(load, 2000); // go() clears these when another section opens; the server asks the drive at most every 5 s
 }
 
 // ---- Search (names in OpenCloud, all spaces)
@@ -797,7 +820,7 @@ function conflicts(main) {
   main.append(h("p", { class: "hint", text: "When a file changed on both sides, the newer copy keeps its name and the other is saved next to it as name.conflict1. Keep This Version makes the conflict copy the file (the current one goes to the backups in the sync state folder); Discard moves the conflict copy to " + trashWhere() + ". The next sync applies either to OpenCloud." }),
     h("div", { id: "conflicts-body" }));
   drawConflicts();
-  timers.push(setInterval(refreshState, 3000));
+  pollPage(refreshState, 3000);
 }
 function drawConflicts() {
   const body = document.getElementById("conflicts-body");
@@ -1020,8 +1043,8 @@ async function syncPage(main, r) {
     selectField("Sync every", "syncIntervalSeconds", [[60,"1 minute"],[300,"5 minutes"],[900,"15 minutes"],[1800,"30 minutes"],[3600,"1 hour"]]),
     selectField("Folders synced at once", "syncParallel", [[1,"1"],[2,"2"],[3,"3"],[4,"4"]], "Folders with a change sync first. A folder whose sync takes more than half the interval syncs less often on the interval (changes still sync it)."),
     textField("Local folder", "localRoot", kept ? "Can't change while folders are kept here. Stop keeping them first." : "New kept folders are placed inside this folder.", { disabled: kept }),
-    numField("Parallel transfers", "transfers", "How many files copy at once (1 to 32).", 1, 32),
-    numField("Parallel checks", "checkers", "How many files are compared at once (1 to 64).", 1, 64),
+    numField("Parallel transfers", "transfers", "How many files copy at once (1 to 16).", 1, 16),
+    numField("Parallel checks", "checkers", "How many files are compared at once (1 to 32).", 1, 32),
     textField("Upload limit", "bwLimitUp", "For syncs and the drive, like 512K (KiB/s) or 2M (MiB/s). Empty: no limit.", { placeholder: "no limit" }),
     textField("Download limit", "bwLimitDown", "Like 512K or 10M. Empty: no limit.", { placeholder: "no limit" })));
   const ta = h("textarea", { spellcheck: "false", "aria-label": "Common excludes" }); ta.value = S.config.commonFilters.join("\n");
@@ -1029,7 +1052,7 @@ async function syncPage(main, r) {
     h("p", { class: "hint", text: "Files matching these rules are never synced, in any kept folder. One rule per line, like - *.tmp (exclude) or + keep.txt (include)." }),
     ta, h("div", { class: "row" },
       h("button", { class: "btn", onclick: () => { if (confirm(filtersChangeText("every kept folder").replace("every kept folder syncs", "Every kept folder syncs"))) save({ commonFilters: ta.value.split("\n") }); } }, "Save Excludes"),
-      h("button", { class: "btn", onclick: () => { ta.value = S.defaults.commonFilters.join("\n"); save({ commonFilters: S.defaults.commonFilters }); } }, "Restore Defaults"))));
+      h("button", { class: "btn", onclick: () => { ta.value = S.defaults.commonFilters.join("\n"); ta.focus(); } }, "Restore Defaults"))));
   const blocked = h("div", { class: "card" }, h("h3", { text: "File names the server doesn't accept" }), h("p", { class: "hint", text: "Loading…" }));
   main.append(blocked);
   try {
@@ -1057,8 +1080,8 @@ function drive(main, r) {
     main.append(h("div", { class: "card", id: "drive-live" }));
     drawDriveButtons();
     pollDrive(r);
-    timers.push(setInterval(() => pollDrive(r), 2000));
-    timers.push(setInterval(refreshState, 3000));
+    pollPage(() => pollDrive(r), 2000);
+    pollPage(refreshState, 3000);
   });
 }
 function drawDriveButtons() {
@@ -1167,10 +1190,13 @@ async function logs(main, r) {
   try { src = await get("logs"); } catch (e) { main.append(h("p", { class: "inline-err", text: e.message })); return; }
   if (r !== render) return;
   if (!src.some(s => s.name === logName)) logName = "app.log";
-  const sel = h("select", { "aria-label": "Log", onchange: () => { logName = sel.value; stick = true; load(); } },
+  const sel = h("select", { "aria-label": "Log", onchange: () => { logName = sel.value; stick = true; load(true); } },
     src.map(s => { const o = h("option", { value: s.name, text: s.label }); if (s.name === logName) o.selected = true; return o; }));
   const pre = h("pre", { class: "log" });
   let stick = true;
+  let lastText;
+  let request = 0;
+  let loading = false;
   pre.addEventListener("scroll", () => { stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20; });
   main.append(h("div", { class: "row" }, sel,
     h("button", { class: "btn", onclick: async () => { try { await navigator.clipboard.writeText(pre.textContent); toast("Copied"); } catch (e) { toast("Couldn't copy", true); } } }, "Copy"),
@@ -1178,23 +1204,29 @@ async function logs(main, r) {
     h("button", { class: "btn danger", onclick: async () => {
       if (!confirm("Clear this log? The file is emptied and can't be recovered.")) return;
       try { await post("log/clear?name=" + encodeURIComponent(logName)); toast("Cleared"); } catch (e) { toast(e.message, true); }
-      load();
+      load(true);
     } }, "Clear…")), pre);
-  async function load() {
-    if (r !== render || document.hidden) return;
+  async function load(force = false) {
+    if (r !== render || document.hidden || (loading && !force)) return;
+    const id = ++request;
+    loading = true;
     let d;
-    try { d = await get("log?name=" + encodeURIComponent(logName) + "&lines=3000"); } catch (e) { return; }
-    if (r !== render) return;
+    try { d = await get("log?name=" + encodeURIComponent(logName) + "&lines=3000"); }
+    catch (e) { return; }
+    finally { if (id === request) loading = false; }
+    if (r !== render || id !== request || d.text === lastText) return;
+    lastText = d.text;
     const frag = document.createDocumentFragment();
     for (const line of d.text.split("\n")) {
-      const cls = /\b(ERROR|CRITICAL|failed|error)\b/.test(line) ? "err" : /\b(WARN|NOTICE|warning)\b/.test(line) ? "warn" : "";
+      const severity = /^(?:\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? +)?(ERROR\s*:|CRITICAL:|NOTICE:)/.exec(line);
+      const cls = !severity ? "" : severity[1] === "NOTICE:" ? "warn" : "err";
       frag.append(h("div", { class: cls, text: line || " " }));
     }
     pre.replaceChildren(frag);
     if (stick) pre.scrollTop = pre.scrollHeight;
   }
   load();
-  timers.push(setInterval(load, 2000));
+  pollPage(load, 2000);
 }
 
 // ---- start
@@ -1205,7 +1237,7 @@ window.addEventListener("hashchange", () => { const id = location.hash.slice(1);
   const id = location.hash.slice(1);
   go(SECTIONS.some(s => s[0] === id) ? id : "folders");
   // The tray asks an open window to switch pages (for example About OpenCloud Bar).
-  setInterval(async () => {
+  gotoTimer = setInterval(async () => {
     if (document.hidden) return;
     try { const g = await get("goto"); if (g.section && SECTIONS.some(s => s[0] === g.section)) go(g.section); } catch (e) { /* ignore */ }
   }, 2000);

@@ -548,6 +548,15 @@ func TestParseSrvNotes(t *testing.T) {
 			t.Errorf("%s: no error", name)
 		}
 	}
+	for _, body := range []string{
+		`{"ocs":{"meta":{"status":"failure","statuscode":200},"data":[{"notification_id":"n1"}]}}`,
+		`{"ocs":{"meta":{"status":"failure","statuscode":"502"},"data":null}}`,
+	} {
+		if got, err := parseSrvNotes(strings.NewReader(body)); err == nil || len(got) != 0 {
+			t.Errorf("accepted failed OCS response %q: %+v %v", body, got, err)
+		}
+	}
+
 }
 
 func ids(ns ...string) []srvNote {
@@ -629,11 +638,11 @@ func TestSeenIDsAreCapped(t *testing.T) {
 func TestSrvNotesBackoff(t *testing.T) {
 	want := []time.Duration{3, 6, 12, 24, 30, 30, 30}
 	for fails, w := range want {
-		if got := srvNotesBackoff(fails); got != w*time.Minute {
+		if got := srvNotesBackoff(fails, srvNotesMaxBackoff); got != w*time.Minute {
 			t.Errorf("%d errors: %v, want %v", fails, got, w*time.Minute)
 		}
 	}
-	if srvNotesBackoff(1000) != 30*time.Minute {
+	if srvNotesBackoff(1000, srvNotesMaxBackoff) != 30*time.Minute {
 		t.Error("not capped")
 	}
 }
@@ -907,7 +916,7 @@ func TestA404DisablesPollingForTheSession(t *testing.T) {
 func TestErrorsBackOffAndASuccessResets(t *testing.T) {
 	r := newNotesRig(t, "")
 	r.f.set(500, "boom")
-	for i, want := range []time.Duration{6, 12, 24, 30, 30} {
+	for i, want := range []time.Duration{6, 12, 24, 48, 96, 120, 120} {
 		before := time.Now()
 		r.poll()
 		_, at, fails, _ := r.state()
@@ -915,6 +924,10 @@ func TestErrorsBackOffAndASuccessResets(t *testing.T) {
 		if fails != i+1 || d < want*time.Minute-time.Second || d > want*time.Minute+time.Minute {
 			t.Fatalf("after error %d: fails %d, next in %v, want %v", i+1, fails, d, want*time.Minute)
 		}
+	}
+	log, err := os.ReadFile(filepath.Join(logDir(), "app.log"))
+	if err != nil || strings.Count(string(log), "OpenCloud notifications: the server answered 500") != 1 {
+		t.Fatalf("repeated 500 log lines: %q (%v)", log, err)
 	}
 	r.f.set(200, notesJSON("a"))
 	before := time.Now()
@@ -928,6 +941,53 @@ func TestErrorsBackOffAndASuccessResets(t *testing.T) {
 	r.poll()
 	if _, _, fails, _ = r.state(); fails != 1 {
 		t.Errorf("garbage: fails %d", fails)
+	}
+}
+
+func TestServerNotesBackOffForTokenAndTransportFailures(t *testing.T) {
+	for _, name := range []string{"token endpoint unavailable", "notification server unreachable"} {
+		t.Run(name, func(t *testing.T) {
+			r := newNotesRig(t, "")
+			if name == "token endpoint unavailable" {
+				st, err := readAuthState()
+				if err != nil {
+					t.Fatal(err)
+				}
+				st.Expiry = time.Time{}
+				st.TokenEndpoint = r.f.srv.URL + "/token"
+				if err := writeAuthState(st); err != nil {
+					t.Fatal(err)
+				}
+				if err := saveRefreshToken(st.account(), "refresh"); err != nil {
+					t.Fatal(err)
+				}
+				r.f.set(http.StatusBadGateway, "")
+			} else {
+				r.f.srv.Close()
+			}
+
+			for range 7 {
+				r.poll()
+			}
+			_, at, fails, _ := r.state()
+			if d := time.Until(at); fails != 7 || d < srvNotesMaxServerBackoff-time.Second || d > srvNotesMaxServerBackoff {
+				t.Fatalf("failures=%d, retry in %v, want 7 failures and a 2h retry", fails, d)
+			}
+		})
+	}
+}
+
+func TestServerNotesMarkMissingSignIn(t *testing.T) {
+	r := newNotesRig(t, "")
+	if err := os.Remove(authFile()); err != nil {
+		t.Fatal(err)
+	}
+	r.poll()
+	if st := r.e.Status(); !st.SignedOut || st.Message != signedOutMessage {
+		t.Fatalf("notification poll did not mark the account signed out: %+v", st)
+	}
+	if _, at, fails, _ := r.state(); !at.IsZero() || fails != 0 {
+		t.Fatalf("a missing sign-in scheduled a retry at %v after %d failures", at, fails)
 	}
 }
 

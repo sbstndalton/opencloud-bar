@@ -197,34 +197,88 @@ enum Pending {
         return m
     }
 
+    /// How long one side's listing may take before it is stopped.
+    static let listTimeout: TimeInterval = 3 * 3600
+
     /// One side as it is now, with the folder's excludes (stdout only: rclone's notices go elsewhere).
-    static func listNow(rclone: String, filters: URL, target: String) async throws -> [String: ListEntry] {
-        let (status, out, err): (Int32, Data, Data) = await withCheckedContinuation { cont in
-            DispatchQueue.global().async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: rclone)
-                p.arguments = ["lsjson", "-R", "--no-mimetype", "--filter-from", filters.path, target]
-                p.environment = Shell.environment()
-                let o = Pipe(), e = Pipe()
-                p.standardOutput = o
-                p.standardError = e
-                let errData = Box()
-                do { try p.run() } catch {
-                    cont.resume(returning: (-1, Data(), Data("\(error)".utf8))); return
+    /// Cancelling the task stops the listing (SIGTERM, then SIGKILL after 5 s).
+    static func listNow(rclone: String, filters: URL, target: String, checkers: Int = 12) async throws -> [String: ListEntry] {
+        let ref = ProcRef()
+        let (status, out, err): (Int32, Data, Data) = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                DispatchQueue.global().async {
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: rclone)
+                    p.arguments = ["lsjson", "-R", "--no-mimetype", "--checkers", String(checkers), "--color", "NEVER",
+                                   "--filter-from", filters.path, target]
+                    p.environment = Shell.environment()
+                    let o = Pipe(), e = Pipe()
+                    p.standardOutput = o
+                    p.standardError = e
+                    let errData = Box()
+                    if let failure = ref.start(p) {
+                        cont.resume(returning: (-1, Data(), Data(failure.utf8))); return
+                    }
+                    DispatchQueue.global().async {
+                        errData.set(e.fileHandleForReading.readDataToEndOfFile())
+                        try? e.fileHandleForReading.close()
+                    }
+                    // A large folder over WebDAV can take well over half an hour to list.
+                    let timeout = DispatchWorkItem { ref.stop() }
+                    DispatchQueue.global().asyncAfter(deadline: .now() + listTimeout, execute: timeout)
+                    let data = o.fileHandleForReading.readDataToEndOfFile()
+                    try? o.fileHandleForReading.close()
+                    p.waitUntilExit()
+                    timeout.cancel()
+                    ref.finished()
+                    cont.resume(returning: (p.terminationStatus, data, errData.get()))
                 }
-                DispatchQueue.global().async { errData.set(e.fileHandleForReading.readDataToEndOfFile()) }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 30 * 60) { if p.isRunning { p.terminate() } }
-                let data = o.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                cont.resume(returning: (p.terminationStatus, data, errData.get()))
             }
+        } onCancel: {
+            ref.stop()
         }
+        try Task.checkCancellation()
         guard status == 0 else {
             let last = String(decoding: err, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 .components(separatedBy: "\n").last ?? ""
             throw Failure.text("couldn't list \(target): \(last)")
         }
         return try parseLsjson(out)
+    }
+
+    /// The running listing, for cancellation from another thread.
+    private final class ProcRef: @unchecked Sendable {
+        private let lock = NSLock()
+        private var p: Process?
+        private var cancelled = false
+        private var done = false
+
+        /// Runs `proc` unless already cancelled; nil if it runs, else why not.
+        func start(_ proc: Process) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            guard !cancelled else { return "cancelled" }
+            do { try proc.run() } catch { return "\(error)" }
+            p = proc
+            return nil
+        }
+
+        func finished() { lock.lock(); done = true; p = nil; lock.unlock() }
+
+        /// SIGTERM now, SIGKILL in 5 s if it is still running.
+        func stop() {
+            lock.lock()
+            cancelled = true
+            let proc = done ? nil : p
+            lock.unlock()
+            guard let proc, proc.isRunning else { return }
+            proc.terminate()
+            let pid = proc.processIdentifier
+            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock(); let still = !self.done; self.lock.unlock()
+                if still, proc.isRunning { kill(pid, SIGKILL) }
+            }
+        }
     }
 
     private final class Box: @unchecked Sendable {
@@ -236,13 +290,20 @@ enum Pending {
     }
 
     /// Checks one folder: its last listings against both sides now.
-    static func check(rclone: String, work: URL, filters: URL, local: URL, remote: String) async throws -> PendingDeletions {
+    static func check(rclone: String, work: URL, filters: URL, local: URL, remote: String, checkers: Int = 12) async throws -> PendingDeletions {
         guard let (p1, p2) = findListings(work) else { throw Failure.text("no sync history to compare with") }
         let last1 = try parseListing(try String(contentsOf: p1, encoding: .utf8))
         let last2 = try parseListing(try String(contentsOf: p2, encoding: .utf8))
-        let now1 = try await listNow(rclone: rclone, filters: filters, target: local.path)
-        let now2 = try await listNow(rclone: rclone, filters: filters, target: remote)
-        return try compare(last1: last1, last2: last2, now1: now1, now2: now2)
+        // Both sides are listed at once: the server's listing is the slow one. If either fails,
+        // the group cancels the other, which stops its rclone instead of waiting for it.
+        let (n1, n2) = try await withThrowingTaskGroup(of: (Int, [String: ListEntry]).self) { g in
+            g.addTask { (1, try await listNow(rclone: rclone, filters: filters, target: local.path, checkers: checkers)) }
+            g.addTask { (2, try await listNow(rclone: rclone, filters: filters, target: remote, checkers: checkers)) }
+            var n1: [String: ListEntry] = [:], n2: [String: ListEntry] = [:]
+            for try await (side, m) in g { if side == 1 { n1 = m } else { n2 = m } }
+            return (n1, n2)
+        }
+        return try compare(last1: last1, last2: last2, now1: n1, now2: n2)
     }
 
     /// Carries the deletions across before a merge: each file deleted on one side is moved from

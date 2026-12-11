@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,7 @@ const (
 	StSkipped     = "skipped"
 	StFailed      = "failed"
 	StNeedsRepair = "needs-repair"   // user must choose repair (a merge of both sides)
-	StBigDeletion = "large-deletion" // bisync refused: more than half the files would be deleted
+	StBigDeletion = "large-deletion" // bisync refused: deletions exceeded the 25% limit
 )
 
 type FolderStatus struct {
@@ -70,27 +71,33 @@ type Status struct {
 // Engine runs the SSH tunnel, the on-demand drive (rclone mount) and the two-way sync
 // (rclone bisync). One mutex guards all state; only one bisync runs at a time.
 type Engine struct {
-	mu       sync.Mutex
-	cfg      Config
-	cfgErr   error
-	status   map[string]*FolderStatus
-	message  string
-	syncing  bool
-	quitting bool
+	mu           sync.Mutex
+	cfg          Config
+	cfgErr       error
+	status       map[string]*FolderStatus
+	message      string
+	syncing      bool
+	quitting     bool
+	shutdownDone chan struct{}
 	// Folders kept while a sync ran: their first sync runs right after it (keys).
 	queued map[string]bool
 	liveS  *liveState // live sync (watch.go)
 	// failStreak: failed runs in a row per folder (a single network blip isn't notified).
 	failStreak map[string]int
 
-	signedOut   bool      // OIDC only: no usable sign-in; nothing runs until the user signs in
-	authRetryAt time.Time // after a transient token-refresh failure, don't retry every tick
+	signedOut     bool // OIDC only: no usable sign-in; nothing runs until the user signs in
+	authRetryAt   time.Time
+	authBackoff   time.Duration
+	authLastError string
 
 	tunnel        *exec.Cmd
 	tunnelDone    chan struct{}
 	tunnelRetryAt time.Time
 
 	mount          *exec.Cmd
+	mountDone      chan struct{}
+	mountedTarget  string
+	mountedRCPort  int
 	mountWanted    bool
 	mountStarted   time.Time
 	mountRetryAt   time.Time
@@ -103,9 +110,11 @@ type Engine struct {
 	remountPending bool
 	remountRetryAt time.Time
 
-	cmds       map[*exec.Cmd]bool // running bisyncs (Shutdown interrupts them)
-	nextSyncAt time.Time
-	changed    chan struct{} // pinged whenever status changes (for the tray)
+	cmds          map[*exec.Cmd]bool // running sync, listing and other engine commands
+	workers       sync.WaitGroup
+	lastSuccessMu sync.Mutex
+	nextSyncAt    time.Time
+	changed       chan struct{} // pinged whenever status changes (for the tray)
 
 	// The drive's remote-control port only answers with these (random each start).
 	rcUser, rcPass string
@@ -120,14 +129,16 @@ type Engine struct {
 	quotaID    string // server|account the quota on hand is from
 
 	// OpenCloud notifications (servernotes.go).
-	snAt     time.Time // no poll before this
-	snBusy   bool
-	snFails  int  // errors in a row
-	snOff    bool // the server has no notifications service: no polling this session
-	snGen    uint64
-	snID     string // server|account the seen ids are from
-	snSeen   srvSeen
-	snLoaded bool // snSeen was read from the file
+	snAt          time.Time // no poll before this
+	snBusy        bool
+	snFails       int // errors in a row
+	snServerFails int // consecutive 5xx errors
+	snLastError   string
+	snOff         bool // the server has no notifications service: no polling this session
+	snGen         uint64
+	snID          string // server|account the seen ids are from
+	snSeen        srvSeen
+	snLoaded      bool // snSeen was read from the file
 
 	notes      notifyState // what has been announced (notify.go)
 	autoMerged []string    // folders merged automatically since the last notification check
@@ -160,7 +171,12 @@ type Engine struct {
 	exclTried  map[string]time.Time
 }
 
-const syncTimeout = 3 * time.Hour
+const (
+	syncIdleTimeout = 30 * time.Minute
+	syncHardTimeout = 12 * time.Hour
+	commandGrace    = time.Minute
+	shutdownGrace   = 2 * time.Minute
+)
 
 func NewEngine() *Engine {
 	cfg, err := loadConfig()
@@ -205,16 +221,37 @@ func (e *Engine) authReady() bool {
 	if time.Now().Before(retry) {
 		return true
 	}
-	if _, err := accessToken(cfg.ServerURL); errors.Is(err, errSignedOut) {
+	_, err := accessToken(cfg.ServerURL)
+	e.mu.Lock()
+	if e.quitting || e.cfg.ServerURL != cfg.ServerURL || e.signedOut {
+		e.mu.Unlock()
+		return false
+	}
+	if errors.Is(err, errSignedOut) {
+		e.mu.Unlock()
 		e.markSignedOut()
 		return false
-	} else if err != nil {
+	}
+	logError := e.noteAuthResultLocked(err, time.Now())
+	e.mu.Unlock()
+	if logError {
 		e.logLine("token refresh failed: %v", err)
-		e.mu.Lock()
-		e.authRetryAt = time.Now().Add(30 * time.Second)
-		e.mu.Unlock()
 	}
 	return true
+}
+
+// noteAuthResultLocked schedules the next refresh and reports whether this error is new.
+func (e *Engine) noteAuthResultLocked(err error, now time.Time) bool {
+	if err == nil {
+		e.authRetryAt, e.authBackoff, e.authLastError = time.Time{}, 0, ""
+		return false
+	}
+	e.authBackoff = min(max(2*e.authBackoff, 30*time.Second), 5*time.Minute)
+	e.authRetryAt = now.Add(e.authBackoff)
+	msg := err.Error()
+	logError := msg != e.authLastError
+	e.authLastError = msg
+	return logError
 }
 
 // errUploadsUnknown: Quit and Sign Out ask first when the upload count can't be read (fail closed).
@@ -239,7 +276,9 @@ func (e *Engine) SignOut(force bool) error {
 			return err
 		}
 	}
-	logout()
+	if err := logout(); err != nil {
+		return err
+	}
 	e.mu.Lock()
 	e.signedOut = true
 	e.message = signedOutMessage
@@ -321,7 +360,7 @@ func portOpen(port int) bool {
 }
 
 func (e *Engine) tunnelOurs() bool {
-	return e.tunnel != nil && e.tunnel.ProcessState == nil
+	return e.tunnel != nil
 }
 
 func (e *Engine) tick() {
@@ -422,10 +461,11 @@ func envFor(cfg Config) []string {
 func (e *Engine) startTunnelLocked() {
 	args := []string{"-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes",
 		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-		"-N", "-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", e.cfg.LocalPort, e.cfg.ServerPort), e.cfg.SSHHost}
+		"-N", "-L", fmt.Sprintf("127.0.0.1:%d:127.0.0.1:%d", e.cfg.LocalPort, e.cfg.ServerPort), "--", e.cfg.SSHHost}
 	cmd := exec.Command(e.cfg.SSH(), args...)
 	hideWindow(cmd)
 	if f := e.logFile("tunnel.log"); f != nil {
+		defer f.Close()
 		cmd.Stdout, cmd.Stderr = f, f
 	}
 	if err := cmd.Start(); err != nil {
@@ -461,8 +501,11 @@ func (e *Engine) waitForTunnel() bool {
 	}
 	for i := 0; i < 20; i++ {
 		e.mu.Lock()
-		ok := e.tunnelOurs()
+		ok, quitting := e.tunnelOurs(), e.quitting
 		e.mu.Unlock()
+		if quitting {
+			return false
+		}
 		if ok && portOpen(cfg.LocalPort) {
 			return true
 		}
@@ -482,6 +525,24 @@ func isDriveLetter(t string) bool { return driveRe.MatchString(t) }
 
 func driveLetterInUse(t string) string {
 	return "Drive letter " + strings.ToUpper(t) + " is already in use — choose another in Settings ▸ Drive"
+}
+
+func mountArgs(cfg Config, command, target, cache, goos string) []string {
+	args := []string{command, cfg.RemoteSpec(), target,
+		"--volname", cfg.VolumeName,
+		"--vfs-cache-mode", "full", "--cache-dir", cache,
+		"--vfs-cache-max-size", cfg.CacheMaxSize, "--vfs-cache-max-age", cfg.CacheMaxAge,
+		"--dir-cache-time", "30s", "--vfs-read-chunk-size", "16M", "--buffer-size", "16M",
+		"--transfers", "4", "--checkers", "8", "--low-level-retries", "10",
+		"--exclude", ".DS_Store", "--exclude", "._*",
+		"--rc", "--rc-addr", fmt.Sprintf("127.0.0.1:%d", cfg.RcPort()),
+		"--log-level", "NOTICE"}
+	args = append(args, bwLimitArgs(cfg.BwLimitUp, cfg.BwLimitDown)...)
+	// WinFsp supports network mode for drive letters only. A folder mount is a fixed disk.
+	if goos == "windows" && isDriveLetter(target) {
+		args = append(args, "--network-mode")
+	}
+	return args
 }
 
 func (e *Engine) startMountLocked() {
@@ -519,22 +580,13 @@ func (e *Engine) startMountLocked() {
 	}
 	cache := filepath.Join(appDir(), "vfs-cache")
 	_ = os.MkdirAll(cache, 0o700)
-	args := []string{mountCommand(), e.cfg.RemoteSpec(), target,
-		"--volname", e.cfg.VolumeName,
-		"--vfs-cache-mode", "full", "--cache-dir", cache,
-		"--vfs-cache-max-size", e.cfg.CacheMaxSize, "--vfs-cache-max-age", e.cfg.CacheMaxAge,
-		"--dir-cache-time", "30s", "--vfs-read-chunk-size", "16M", "--buffer-size", "16M",
-		"--transfers", "4", "--checkers", "8", "--low-level-retries", "10",
-		"--exclude", ".DS_Store", "--exclude", "._*",
-		"--rc", "--rc-addr", fmt.Sprintf("127.0.0.1:%d", e.cfg.RcPort()),
-		"--log-level", "NOTICE"}
-	args = append(args, bwLimitArgs(e.cfg.BwLimitUp, e.cfg.BwLimitDown)...)
-	args = append(args, mountExtraArgs()...)
+	args := mountArgs(e.cfg, mountCommand(), target, cache, runtime.GOOS)
 	cmd := exec.Command(e.cfg.Rclone(), args...)
 	// The rc login goes in the environment, not the command line, so other users can't read it.
 	cmd.Env = append(envFor(e.cfg), "RCLONE_RC_USER="+e.rcUser, "RCLONE_RC_PASS="+e.rcPass)
 	hideWindow(cmd)
 	if f := e.logFile("drive.log"); f != nil {
+		defer f.Close()
 		cmd.Stdout, cmd.Stderr = f, f
 	}
 	if err := cmd.Start(); err != nil {
@@ -543,8 +595,12 @@ func (e *Engine) startMountLocked() {
 		return
 	}
 	e.mount, e.mountStarted, e.unmountRequest = cmd, time.Now(), false
+	e.mountedTarget, e.mountedRCPort = target, e.cfg.RcPort()
+	done := make(chan struct{})
+	e.mountDone = done
 	e.logLine("drive mount started at %s", target)
 	go func() {
+		defer close(done)
 		err := cmd.Wait()
 		code := 0
 		if cmd.ProcessState != nil {
@@ -554,7 +610,6 @@ func (e *Engine) startMountLocked() {
 		defer e.mu.Unlock()
 		defer e.notify()
 		e.mount = nil
-		still := isMounted(target)
 		if e.quitting {
 			return
 		}
@@ -568,6 +623,7 @@ func (e *Engine) startMountLocked() {
 			e.logLine("drive ejected from the menu")
 			return
 		}
+		still := isMounted(target)
 		if !still && code == 0 {
 			e.mountWanted = false
 			e.mountBackoff = 5 * time.Second
@@ -588,25 +644,24 @@ func (e *Engine) startMountLocked() {
 	}()
 }
 
-const driveBusyText = "The drive is in use, so the new bandwidth limit applies once it can restart (close files on the drive)"
+const driveBusyText = "The drive is in use, so the new drive settings apply once it can restart (close files on the drive)"
 
 // restartDrive stops the drive so the next tick starts it with new settings. If the drive is
 // busy it keeps running with the old ones, says so, and tries again every minute.
 func (e *Engine) restartDrive() {
 	e.mu.Lock()
 	m := e.mount
-	if m == nil || e.remountRequest {
+	if m == nil || e.remountRequest || e.quitting {
 		e.remountPending = e.remountPending && m != nil
 		e.mu.Unlock()
 		return
 	}
 	e.remountRequest = true
-	target := e.mountTargetLocked()
 	e.mu.Unlock()
 	err := e.unmount(m)
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if err != nil && isMounted(target) {
+	if err != nil && e.mount == m {
 		// Still mounted (busy): it wasn't stopped, so its exit later is not ours.
 		e.remountRequest, e.remountPending = false, true
 		e.remountRetryAt = time.Now().Add(time.Minute)
@@ -624,27 +679,27 @@ func (e *Engine) restartDrive() {
 
 // unmount stops the drive: the OS unmount where there is one, else rclone's own quit,
 // then waits for rclone to exit. Fails (and leaves rclone running) if the drive is busy.
-func (e *Engine) unmount(m *exec.Cmd) error { return e.unmountAt(m, e.mountTarget()) }
-
-// unmountAt is unmount for a drive mounted at target (the old place when settings moved it).
-func (e *Engine) unmountAt(m *exec.Cmd, target string) error {
+func (e *Engine) unmount(m *exec.Cmd) error {
+	e.mu.Lock()
+	if e.mount != m {
+		e.mu.Unlock()
+		return nil
+	}
+	target, port, done := e.mountedTarget, e.mountedRCPort, e.mountDone
+	e.mu.Unlock()
 	err := unmountOS(target)
 	if err == errNoOSUnmount {
-		_, err = e.rc("core/quit", 15*time.Second)
+		_, err = e.rcAt(port, "core/quit", 15*time.Second)
 	}
 	if err != nil {
 		return err
 	}
-	for i := 0; i < 150; i++ {
-		e.mu.Lock()
-		gone := e.mount != m
-		e.mu.Unlock()
-		if gone {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
+	select {
+	case <-done:
+		return nil
+	case <-time.After(15 * time.Second):
+		return errors.New("rclone did not exit after unmount")
 	}
-	return fmt.Errorf("rclone did not exit after unmount")
 }
 
 // PendingUploads returns files written to the drive that aren't uploaded yet (-1 if unknown).
@@ -674,8 +729,16 @@ func (e *Engine) PendingUploads() int {
 // rc calls the drive's rclone remote control (127.0.0.1 only, with this run's login).
 func (e *Engine) rc(method string, timeout time.Duration) ([]byte, error) {
 	e.mu.Lock()
-	port, user, pass := e.cfg.RcPort(), e.rcUser, e.rcPass
+	port := e.mountedRCPort
+	if port == 0 {
+		port = e.cfg.RcPort()
+	}
 	e.mu.Unlock()
+	return e.rcAt(port, method, timeout)
+}
+
+func (e *Engine) rcAt(port int, method string, timeout time.Duration) ([]byte, error) {
+	user, pass := e.rcUser, e.rcPass
 	req, err := http.NewRequest("POST", fmt.Sprintf("http://127.0.0.1:%d/%s", port, method), strings.NewReader("{}"))
 	if err != nil {
 		return nil, err
@@ -819,6 +882,8 @@ func (e *Engine) loadLastSuccess() map[string]time.Time {
 }
 
 func (e *Engine) saveLastSuccess() {
+	e.lastSuccessMu.Lock()
+	defer e.lastSuccessMu.Unlock()
 	e.mu.Lock()
 	raw := map[string]string{}
 	for _, f := range e.cfg.Kept {
@@ -829,8 +894,7 @@ func (e *Engine) saveLastSuccess() {
 	file := e.lastSuccessFile()
 	e.mu.Unlock()
 	if b, err := json.MarshalIndent(raw, "", "  "); err == nil {
-		_ = os.MkdirAll(filepath.Dir(file), 0o700)
-		_ = os.WriteFile(file, b, 0o600)
+		_ = writePrivateFile(file, b)
 	}
 }
 
@@ -894,7 +958,7 @@ func (e *Engine) serverTooBusy() string {
 		return ""
 	}
 	out, err := e.run(20*time.Second, nil, cfg.SSH(), "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-		cfg.SSHHost, "grep MemAvailable /proc/meminfo")
+		"--", cfg.SSHHost, "grep MemAvailable /proc/meminfo")
 	// Look for "MemAvailable:   12345678 kB"; ssh may add warning lines (stdout and stderr are combined).
 	// No quotes or $ in the remote command: Windows ssh mangles them.
 	var mib int
@@ -1055,29 +1119,41 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	}
 	filters := cfg.filtersPath(f)
 	r := folderRun{cfg: cfg, f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker, trigger: trigger}
-	if b, err := os.ReadFile(filters); err == nil && string(b) != filtersText(cfg, f) && !first && mode == modeNormal {
-		// The excludes changed, so rclone will want a resync: a merge, which can't carry a
-		// deletion across and brings deleted files back from the other side. First finish what
-		// the old excludes saw with one plain sync, so pending deletions reach the other side.
-		if onlyAppFilterChanged(string(b), filtersText(cfg, f)) {
-			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600) // as below, if this sync fails
+	nextFilters := filtersText(cfg, f)
+	previous, readErr := os.ReadFile(filters)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		e.setState(f, StFailed, "couldn't read the folder's excludes: "+readErr.Error())
+		return false
+	}
+	// A retry for listing drift or an approved delete still uses the filter set that produced
+	// its listings. Apply pending excludes on a subsequent normal sync.
+	if string(previous) != nextFilters && mode != modeAllowBigDeletion && mode != modeDriftRetry {
+		flushOld := readErr == nil && !first && mode == modeNormal
+		if flushOld {
+			// Finish the old sync first so outstanding deletes reach the other side.
+			e.logLine("%s: the excludes changed; syncing once with the old ones first", f.Path)
+			if out, err := e.bisync(r, "sync (before the excludes change)"); err != nil {
+				e.logLine("%s: keeping the old excludes because the sync didn't finish", f.Path)
+				res := classifyBisync(out, errors.Is(err, context.DeadlineExceeded))
+				if res.outcome == outcomeFiltersChanged {
+					e.markNeedsRepair(f, "the previous excludes no longer match the sync history; choose Repair")
+				} else {
+					e.syncFailed(r, res, out)
+				}
+				return false
+			}
 		}
-		e.logLine("%s: the excludes changed; syncing once with the old ones first", f.Path)
-		_, ferr := e.bisync(r, "sync (before the excludes change)")
-		_ = os.WriteFile(filters, []byte(filtersText(cfg, f)), 0o600)
-		if ferr == nil {
+		if err := writePrivateFile(filters, []byte(nextFilters)); err != nil {
+			e.setState(f, StFailed, "couldn't write the folder's excludes: "+err.Error())
+			return false
+		}
+		if flushOld {
 			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600)
 			return e.filtersUpgradeMerge(r)
 		}
-		e.logLine("%s: the sync before the excludes change didn't finish; going on as usual", f.Path)
-	}
-	if b, err := os.ReadFile(filters); string(b) != filtersText(cfg, f) {
-		if err == nil && onlyAppFilterChanged(string(b), filtersText(cfg, f)) {
-			// Only the app's own line changed (an upgrade): rclone will want a resync, which
-			// is then one automatic merge instead of a Repair for the user.
+		if readErr == nil && onlyAppFilterChanged(string(previous), nextFilters) {
 			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600)
 		}
-		_ = os.WriteFile(filters, []byte(filtersText(cfg, f)), 0o600)
 	}
 	if mode == modeExcludesRecover {
 		return e.recoverExcludes(r, parkedReason)
@@ -1107,8 +1183,8 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 			e.setState(f, StFailed, missingLocalText(f.DisplayName()))
 			return false
 		}
-		if e.remoteMissingOrEmpty(cfg, f) {
-			e.setState(f, StFailed, missingRemoteText)
+		if problem := e.remoteProblem(cfg, f); problem != "" {
+			e.setState(f, StFailed, problem)
 			return false
 		}
 		extra = []string{"--force"}
@@ -1127,7 +1203,7 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		e.logLine("%s: still needs repair (plain sync failed)", f.Path)
 		return stillParked()
 	}
-	if res.outcome == outcomeFiltersChanged && exists(cfg.statePath(f, ".filters-upgraded")) {
+	if mode == modeNormal && res.outcome == outcomeFiltersChanged && exists(cfg.statePath(f, ".filters-upgraded")) {
 		return e.filtersUpgradeMerge(r)
 	}
 	if res.outcome != outcomeDrift {
@@ -1173,8 +1249,8 @@ func (e *Engine) filtersUpgradeMerge(r folderRun) bool {
 		e.setState(f, StFailed, missingLocalText(f.DisplayName()))
 		return false
 	}
-	if e.remoteMissingOrEmpty(r.cfg, f) {
-		e.setState(f, StFailed, missingRemoteText)
+	if problem := e.remoteProblem(r.cfg, f); problem != "" {
+		e.setState(f, StFailed, problem)
 		return false
 	}
 	marker := r.cfg.statePath(f, ".filters-upgraded")
@@ -1187,10 +1263,9 @@ func (e *Engine) filtersUpgradeMerge(r folderRun) bool {
 	return ok
 }
 
-// filtersText is the folder's filters file: its own excludes, the common ones, and the
-// backup folder.
+// filtersText puts the reserved backup rule before user rules, which are first-match.
 func filtersText(cfg Config, f KeptFolder) string {
-	lines := append(append(append([]string{}, f.ExtraFilters...), cfg.CommonFilters...), backupFilter)
+	lines := append(append([]string{backupFilter}, f.ExtraFilters...), cfg.CommonFilters...)
 	return strings.Join(lines, "\n") + "\n"
 }
 
@@ -1249,29 +1324,23 @@ func backupArgs(cfg Config, f KeptFolder, stamp string) []string {
 
 // bisync runs one rclone bisync for the folder with the common flags plus extra.
 func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, error) {
-	tr, ck := r.cfg.Transfers, r.cfg.Checkers
-	if tr <= 0 {
-		tr = 4
-	}
-	if ck <= 0 {
-		ck = 6
-	}
 	// INFO: bisync then says what it copies and deletes, for Recent Changes (changes.go), and
 	// a merge's every copy can be checked afterwards.
 	level := "INFO"
 	args := []string{"bisync", r.local, r.cfg.RemoteFor(r.f) + r.f.Path,
 		"--workdir", r.work, "--filters-file", r.filters,
 		"--create-empty-src-dirs", "--compare", "size,modtime",
-		"--resilient", "--recover", "--max-lock", "10m",
+		"--resilient", "--recover", "--max-lock", "10m", "--max-delete", "25", "--color", "NEVER",
 		"--conflict-resolve", "newer", "--conflict-loser", "num",
-		"--transfers", strconv.Itoa(tr), "--checkers", strconv.Itoa(ck), "--log-level", level,
+		"--transfers", strconv.Itoa(r.cfg.syncTransfers()), "--checkers", strconv.Itoa(r.cfg.syncCheckers()), "--log-level", level,
 		"--stats", "2s", "--stats-log-level", "NOTICE", // progress for the menu (activity.go)
 		"--stats-file-name-length", "0"} // whole file names in the Transferring: lines
 	args = append(args, bwLimitArgs(r.cfg.BwLimitUp, r.cfg.BwLimitDown)...)
 	args = append(args, extra...)
 	changes := newChangeCollector()
 	key := r.f.Key()
-	sf := &statsFilter{onLine: changes.line, folder: key, onTransfers: func(list []Transfer) { e.setTransfers(key, list) }, onFiles: func(n int) {
+	progress := make(chan struct{}, 1)
+	sf := &statsFilter{progress: progress, onLine: changes.line, folder: key, onTransfers: func(list []Transfer) { e.setTransfers(key, list) }, onFiles: func(n int) {
 		e.mu.Lock()
 		changed := false
 		if a := e.active[key]; a != nil && a.files != n {
@@ -1293,7 +1362,10 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 		a.files = 0
 	}
 	e.mu.Unlock()
-	out, err := e.run(syncTimeout, sf, r.cfg.Rclone(), args...)
+	out, err := e.runCommand(r.cfg, syncHardTimeout, syncIdleTimeout, progress, sf, r.cfg.Rclone(), args...)
+	if errors.Is(err, context.Canceled) {
+		out += "\ncontext canceled"
+	}
 	sf.Flush()
 	e.setTransfers(key, nil) // the run is over (sf is closed, so nothing re-adds them)
 	wrote, over := changes.localWrites()
@@ -1349,25 +1421,31 @@ func (e *Engine) syncFailed(r folderRun, res bisyncResult, out string) {
 			e.setState(f, StFailed, missingLocalText(f.DisplayName()))
 			return
 		}
-		if res.side != "Path1" && e.remoteMissingOrEmpty(r.cfg, f) {
-			e.setState(f, StFailed, missingRemoteText)
-			return
+		if res.side != "Path1" {
+			if problem := e.remoteProblem(r.cfg, f); problem != "" {
+				e.setState(f, StFailed, problem)
+				return
+			}
 		}
 		e.setState(f, StBigDeletion, bigDeletionSide(res.side))
 	case outcomeFiltersChanged:
 		e.markNeedsRepair(f, "the excludes changed, so the sync history must start over; choose Repair")
 	case outcomeNeedsResync:
-		if strings.Contains(out, "directory not found") && e.remoteMissingOrEmpty(r.cfg, f) {
-			e.setState(f, StFailed, missingRemoteText)
-			return
+		if strings.Contains(out, "directory not found") {
+			if problem := e.remoteProblem(r.cfg, f); problem != "" {
+				e.setState(f, StFailed, problem)
+				return
+			}
 		}
 		e.markNeedsRepair(f, "sync history is out of date")
 	case outcomeDrift:
 		e.parkDrift(f, driftReason(res.path, "choose Repair when it's quiet"))
 	default:
-		if strings.Contains(out, "directory not found") && e.remoteMissingOrEmpty(r.cfg, f) {
-			e.setState(f, StFailed, missingRemoteText)
-			return
+		if strings.Contains(out, "directory not found") {
+			if problem := e.remoteProblem(r.cfg, f); problem != "" {
+				e.setState(f, StFailed, problem)
+				return
+			}
 		}
 		if transientNetwork(out) {
 			e.setStateNet(f, StFailed, "network problem; will retry (see the sync log)", true)
@@ -1394,15 +1472,34 @@ func transientNetwork(out string) bool {
 	return true
 }
 
-// remoteMissingOrEmpty is true when the folder is gone from OpenCloud or holds nothing. A
-// "safety abort" then means the server copy vanished, not that the user deleted files: the
-// large-deletion override must not be offered, or it would empty this computer's copy too.
-func (e *Engine) remoteMissingOrEmpty(cfg Config, f KeptFolder) bool {
-	out, err := e.run(time.Minute, nil, cfg.Rclone(), "lsf", "--max-depth", "1", "--exclude", ".DS_Store", cfg.RemoteFor(f)+f.Path)
+// remoteProblem reports an empty or missing remote folder separately from a failed
+// check. Only a successful, nonempty listing can authorize a destructive sync.
+func (e *Engine) remoteProblem(cfg Config, f KeptFolder) string {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cfg.Rclone(), "lsf", "--max-depth", "1", "--exclude", ".DS_Store",
+		"--log-level", "ERROR", "--color", "NEVER", cfg.RemoteFor(f)+f.Path)
+	cmd.Env = envFor(cfg)
+	hideWindow(cmd)
+	cmd.WaitDelay = 5 * time.Second
+	var listed, failures bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &listed, &failures
+	done, err := e.startCommand(cmd)
 	if err != nil {
-		return strings.Contains(out, "directory not found") || strings.Contains(out, "not found")
+		return remoteUncheckedText
 	}
-	return strings.TrimSpace(out) == ""
+	if err := <-done; err != nil || failures.Len() > 0 {
+		var exitErr *exec.ExitError
+		// rclone exit code 3 means the requested directory was not found.
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 3 && ctx.Err() == nil {
+			return missingRemoteText
+		}
+		return remoteUncheckedText
+	}
+	if strings.TrimSpace(listed.String()) == "" {
+		return missingRemoteText
+	}
+	return ""
 }
 
 // bigDeletionSide is where the files were deleted, for the folder's detail text.
@@ -1416,19 +1513,49 @@ func bigDeletionSide(side string) string {
 	return ""
 }
 
-// run executes a command, optionally teeing output to a log, and tracks it so Shutdown can stop it.
+// startCommand registers the child before releasing the lock so shutdown can't miss it.
+func (e *Engine) startCommand(cmd *exec.Cmd) (<-chan error, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.quitting {
+		return nil, context.Canceled
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	if e.cmds == nil {
+		e.cmds = make(map[*exec.Cmd]bool)
+	}
+	e.cmds[cmd] = true
+	e.workers.Add(1)
+	done := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		e.mu.Lock()
+		delete(e.cmds, cmd)
+		e.mu.Unlock()
+		e.workers.Done()
+		done <- err
+	}()
+	return done, nil
+}
+
+// run executes an engine command with a wall-clock deadline.
 func (e *Engine) run(timeout time.Duration, logTo io.Writer, name string, args ...string) (string, error) {
-	cfg := e.config()
+	return e.runCommand(e.config(), timeout, 0, nil, logTo, name, args...)
+}
+
+// runCommand also supports a resettable inactivity deadline for bisync.
+func (e *Engine) runCommand(cfg Config, timeout, idle time.Duration, progress <-chan struct{}, logTo io.Writer, name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	cmd.Env = envFor(cfg)
 	hideWindow(cmd)
-	tracked := name == cfg.Rclone() && len(args) > 0 && args[0] == "bisync"
-	// A bisync's output is kept only in part (headTail): at INFO it has a line per file.
+	// Keep only the head and tail of bisync's output: at INFO it can log a line per file.
 	var buf interface {
 		io.Writer
 		String() string
 	} = &bytes.Buffer{}
-	if tracked {
+	if idle > 0 {
 		buf = &headTail{}
 	}
 	var w io.Writer = buf
@@ -1436,35 +1563,42 @@ func (e *Engine) run(timeout time.Duration, logTo io.Writer, name string, args .
 		w = io.MultiWriter(buf, logTo)
 	}
 	cmd.Stdout, cmd.Stderr = w, w
-	// Don't wait forever for output pipes that a finished process left open (seen with ssh on Windows).
+	// Don't wait forever for output pipes left open by other processes.
 	cmd.WaitDelay = 5 * time.Second
-	if err := cmd.Start(); err != nil {
+	done, err := e.startCommand(cmd)
+	if err != nil {
 		return "", err
 	}
-	if tracked {
-		e.mu.Lock()
-		if e.cmds == nil {
-			e.cmds = map[*exec.Cmd]bool{}
-		}
-		e.cmds[cmd] = true
-		e.mu.Unlock()
-		defer func() { e.mu.Lock(); delete(e.cmds, cmd); e.mu.Unlock() }()
+	hard := time.NewTimer(timeout)
+	defer hard.Stop()
+	var inactivity *time.Timer
+	var idleC <-chan time.Time
+	if idle > 0 {
+		inactivity = time.NewTimer(idle)
+		defer inactivity.Stop()
+		idleC = inactivity.C
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return buf.String(), err
-	case <-time.After(timeout):
-		interrupt(cmd) // bisync finishes the current file and saves its state
+wait:
+	for {
 		select {
-		case <-done:
-		case <-time.After(time.Minute):
-			_ = cmd.Process.Kill()
-			<-done
+		case err := <-done:
+			return buf.String(), err
+		case <-progress:
+			inactivity.Reset(idle)
+		case <-hard.C:
+			break wait
+		case <-idleC:
+			break wait
 		}
-		return buf.String(), context.DeadlineExceeded
 	}
+	interrupt(cmd) // bisync can finish the current file and save its state
+	select {
+	case <-done:
+	case <-time.After(commandGrace):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+	return buf.String(), context.DeadlineExceeded
 }
 
 func (e *Engine) find(path string) (KeptFolder, bool) {
@@ -1770,12 +1904,17 @@ func (e *Engine) UnsyncedCount(path string) int {
 	cfg := e.config()
 	local := cfg.Local(f)
 	all, err1 := e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", local)
-	synced, err2 := e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", "--filters-file", e.filtersFile(f), local)
+	synced, err2 := e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", "--filter-from", cfg.filtersPath(f), local)
 	if err1 != nil || err2 != nil {
 		return -1
 	}
-	n := len(strings.Split(strings.TrimSpace(all), "\n")) - len(strings.Split(strings.TrimSpace(synced), "\n"))
-	return max(0, n)
+	lines := func(out string) int {
+		if out = strings.TrimSuffix(out, "\n"); out == "" {
+			return 0
+		}
+		return strings.Count(out, "\n") + 1
+	}
+	return max(0, lines(all)-lines(synced))
 }
 
 // Unkeep does a final sync, then moves the local copy to the trash (or a holding folder).
@@ -1791,27 +1930,13 @@ func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error
 		return false, settingsBroken(bad)
 	}
 	return e.exclusiveQ(func() {
-		// This computer's copy is gone or empty (an unplugged disk, say): there is nothing to
-		// upload or move away, so just stop keeping it. Syncing would only fail (or worse).
-		if local := e.config().Local(f); localMissingOrEmpty(local) {
-			e.logLine("%s: local copy is missing or empty; stopped keeping it without a final sync", f.Path)
-		} else {
-			if !e.syncFolder(f, modeNormal) {
-				result(fmt.Errorf("couldn't sync %q; nothing was removed", f.DisplayName()))
-				return
-			}
-			if err := moveToTrash(local); err != nil {
-				result(fmt.Errorf("couldn't move it to %s: %w", trashName(), err))
-				return
-			}
+		cfg := e.config()
+		local := cfg.Local(f)
+		move := !localMissingOrEmpty(local)
+		if move && !e.syncFolder(f, modeNormal) {
+			result(fmt.Errorf("couldn't sync %q; nothing was removed", f.DisplayName()))
+			return
 		}
-		_ = os.RemoveAll(e.workDir(f))
-		e.remoteForget(f) // before its .server-etag goes: a check finishing later doesn't write it
-		for _, s := range []string{".initialised", ".needs-repair", ".auto-merge", ".drift-parked", ".filters-upgraded", ".server-etag"} {
-			_ = os.Remove(e.stateFile(f, s))
-		}
-		_ = os.Remove(e.filtersFile(f))
-		forgetChanges(e.config(), f.Key())
 		e.mu.Lock()
 		// Remove just this entry from the file's kept list.
 		next, err := editConfig(func(raw map[string]json.RawMessage) error {
@@ -1835,7 +1960,27 @@ func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error
 			e.refreshStatusLocked()
 		}
 		e.mu.Unlock()
-		result(err)
+		if err != nil {
+			result(err)
+			return
+		}
+		_ = os.RemoveAll(cfg.workPath(f))
+		e.remoteForget(f) // before its .server-etag goes: a check finishing later doesn't write it
+		for _, suffix := range []string{".initialised", ".needs-repair", ".auto-merge", ".drift-parked", ".filters-upgraded", ".server-etag", ".conflicts.json"} {
+			_ = os.Remove(cfg.statePath(f, suffix))
+		}
+		_ = os.Remove(cfg.filtersPath(f))
+		forgetChanges(cfg, f.Key())
+		if move {
+			if err := moveToTrash(local); err != nil {
+				result(fmt.Errorf("stopped keeping %q, but couldn't move its local copy to %s: %w", f.DisplayName(), trashName(), err))
+				return
+			}
+		} else {
+			e.logLine("%s: local copy is missing or empty; stopped keeping it without a final sync", f.Path)
+		}
+		e.notify()
+		result(nil)
 	})
 }
 
@@ -1849,6 +1994,10 @@ func (e *Engine) Reload() error {
 	}
 	out := cfg.OIDC() && cfg.Configured() && !haveCredentials(cfg) // keyring access: not under the lock
 	e.mu.Lock()
+	if e.quitting {
+		e.mu.Unlock()
+		return context.Canceled
+	}
 	if e.syncing {
 		e.mu.Unlock()
 		return fmt.Errorf("a sync is running; reload when it finishes")
@@ -1856,7 +2005,16 @@ func (e *Engine) Reload() error {
 	reconnect := cfg.SSHHost != e.cfg.SSHHost || cfg.LocalPort != e.cfg.LocalPort || cfg.ServerPort != e.cfg.ServerPort ||
 		cfg.DavPath != e.cfg.DavPath || cfg.RcloneRemote != e.cfg.RcloneRemote || cfg.MountPoint != e.cfg.MountPoint ||
 		cfg.ServerURL != e.cfg.ServerURL || cfg.AuthMode() != e.cfg.AuthMode() || cfg.Tunnel() != e.cfg.Tunnel()
-	remount := cfg.BwLimitUp != e.cfg.BwLimitUp || cfg.BwLimitDown != e.cfg.BwLimitDown // the drive's limit
+	remount := cfg.BwLimitUp != e.cfg.BwLimitUp || cfg.BwLimitDown != e.cfg.BwLimitDown ||
+		cfg.CacheMaxSize != e.cfg.CacheMaxSize || cfg.CacheMaxAge != e.cfg.CacheMaxAge || cfg.VolumeName != e.cfg.VolumeName
+	mountingChanged := cfg.Mounting() != e.cfg.Mounting()
+	if mountingChanged {
+		e.mountWanted = cfg.Mounting()
+		e.mountRetryAt = time.Time{}
+	}
+	if cfg.ServerURL != e.cfg.ServerURL || out != e.signedOut {
+		e.noteAuthResultLocked(nil, time.Time{})
+	}
 	// Folders whose excludes changed (their own, or the common ones): rclone will want their
 	// sync started over. That is one automatic backed-up merge, right away, not a Repair.
 	var refiltered []KeptFolder
@@ -1881,7 +2039,6 @@ func (e *Engine) Reload() error {
 		// what piled up isn't news. The next fetch only records (no flood).
 		e.resetSrvNotesLocked(e.cfg, cfg)
 	}
-	oldTarget := e.mountTargetLocked() // where a running drive is mounted
 	e.cfg, e.cfgErr = cfg, nil
 	e.signedOut = out
 	if out {
@@ -1893,9 +2050,6 @@ func (e *Engine) Reload() error {
 	}
 	e.refreshStatusLocked()
 	for _, f := range refiltered {
-		if exists(cfg.statePath(f, ".initialised")) {
-			_ = os.WriteFile(cfg.statePath(f, ".filters-upgraded"), nil, 0o600)
-		}
 		e.queueLocked(f.Key())
 	}
 	if !reconnect {
@@ -1903,72 +2057,74 @@ func (e *Engine) Reload() error {
 	}
 	m, t := e.mount, e.tunnel
 	e.mu.Unlock()
-	if remount && !reconnect && m != nil {
+	if (remount || mountingChanged || reconnect) && m != nil {
 		e.restartDrive()
 	}
-	if reconnect {
-		if m != nil {
-			e.mu.Lock()
-			e.unmountRequest = true
-			e.mu.Unlock()
-			_ = e.unmountAt(m, oldTarget)
-		}
-		if t != nil && t.Process != nil {
-			_ = t.Process.Kill()
-		}
+	if reconnect && t != nil && t.Process != nil {
+		_ = t.Process.Kill()
 	}
+	e.notify()
 	return nil
 }
 
-// Shutdown lets a running sync finish its current file, unmounts the drive, closes the tunnel.
-func (e *Engine) Shutdown() {
+// Shutdown lets running syncs save their state, then unmounts the drive and closes the tunnel.
+func (e *Engine) Shutdown() { e.shutdown(shutdownGrace) }
+
+func (e *Engine) shutdown(grace time.Duration) {
 	e.mu.Lock()
-	if e.quitting {
+	if done := e.shutdownDone; done != nil {
 		e.mu.Unlock()
+		<-done
 		return
 	}
 	e.quitting = true
+	e.shutdownDone = make(chan struct{})
+	defer close(e.shutdownDone)
 	e.stopWatchesLocked()
 	var cs []*exec.Cmd
 	for c := range e.cmds {
 		cs = append(cs, c)
 	}
 	e.work, e.queued, e.exclQ = nil, nil, nil
-	m, t, td := e.mount, e.tunnel, e.tunnelDone
+	m, md, t, td := e.mount, e.mountDone, e.tunnel, e.tunnelDone
 	e.mu.Unlock()
-	if len(cs) > 0 {
-		for _, c := range cs {
-			interrupt(c)
-		}
-		for i := 0; i < 1200; i++ { // up to 2 minutes
-			e.mu.Lock()
-			running := len(e.cmds) > 0
-			e.mu.Unlock()
-			if !running {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
+
+	for _, c := range cs {
+		interrupt(c)
 	}
-	if m != nil {
-		_ = e.unmount(m)
+	done := make(chan struct{})
+	go func() {
+		e.workers.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(grace):
+		for _, c := range cs {
+			_ = c.Process.Kill()
+		}
+		<-done
+	}
+	if m != nil && m.Process != nil {
+		if err := e.unmount(m); err != nil {
+			_ = m.Process.Kill()
+		}
+		<-md
 	}
 	if t != nil && t.Process != nil {
 		_ = t.Process.Kill()
-		if td != nil {
-			<-td
-		}
+		<-td
 	}
 	e.logLine("stopped")
 }
 
 func (e *Engine) Status() Status {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	st := Status{Message: e.message, Syncing: e.syncing, DriveWanted: e.mountWanted && e.cfg.Mounting()}
-	st.UseTunnel, st.SignedOut = e.cfg.Tunnel(), e.cfg.OIDC() && e.signedOut
-	st.TunnelUp = !e.cfg.Tunnel() || (e.tunnelOurs() && portOpen(e.cfg.LocalPort))
-	st.DriveMounted = e.cfg.Mounting() && isMounted(e.mountTargetLocked())
+	cfg := e.cfg
+	tunnelOurs := e.tunnelOurs()
+	mountTarget := e.mountTargetLocked()
+	st := Status{Message: e.message, Syncing: e.syncing, DriveWanted: e.mountWanted && cfg.Mounting()}
+	st.UseTunnel, st.SignedOut = cfg.Tunnel(), cfg.OIDC() && e.signedOut
 	st.Paused = e.cfg.Paused
 	if st.Paused && !e.cfg.pauseEnd().IsZero() {
 		st.PausedUntil = e.cfg.PausedUntil
@@ -1999,32 +2155,40 @@ func (e *Engine) Status() Status {
 			oldest = s.LastSuccess
 		}
 	}
+	var activity string
+	if st.Syncing {
+		activity = e.activitySummaryLocked()
+	}
+	e.mu.Unlock()
+
+	st.TunnelUp = !st.UseTunnel || (tunnelOurs && portOpen(cfg.LocalPort))
+	st.DriveMounted = cfg.Mounting() && isMounted(mountTarget)
 	st.Conflicts = conflictCount(st.Folders)
 	switch {
 	case st.ConfigError != "":
 		st.Summary = st.ConfigError
-	case !e.cfg.Configured():
+	case !cfg.Configured():
 		st.Summary = "Not set up: choose Set Up / Sign In…"
 	case st.SignedOut:
 		st.Summary = signedOutMessage
-	case e.syncing:
-		st.Summary = e.activitySummaryLocked()
+	case st.Syncing:
+		st.Summary = activity
 	case len(problems) > 0:
 		st.Summary = attentionSummary(problems)
 	case st.Paused && !oldest.IsZero():
 		st.Summary = "Paused · synced " + ago(oldest)
 	case st.Paused:
 		st.Summary = "Paused"
-	case len(e.cfg.Kept) > 0 && all:
+	case len(cfg.Kept) > 0 && all:
 		st.Summary = "Up to date · synced " + ago(oldest)
 	case !st.TunnelUp:
 		st.Summary = "Connecting to server…"
-	case len(e.cfg.Kept) == 0:
+	case len(cfg.Kept) == 0:
 		st.Summary = "Nothing kept on this computer"
 	default:
 		st.Summary = "Waiting for first sync"
 	}
-	if st.Conflicts > 0 && st.ConfigError == "" && !e.syncing {
+	if st.Conflicts > 0 && st.ConfigError == "" && !st.Syncing {
 		st.Summary += " · " + conflictsText(st.Conflicts)
 	}
 	return st

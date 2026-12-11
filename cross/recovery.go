@@ -114,6 +114,7 @@ func driftReason(path, note string) string {
 }
 
 const missingRemoteText = "Folder is missing or empty in OpenCloud"
+const remoteUncheckedText = "couldn't check the folder in OpenCloud; will retry"
 
 // missingLocalText is shown when this computer's copy vanished (an unplugged disk, a moved
 // folder). Never offer the large-deletion override then: it would empty the server copy.

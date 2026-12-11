@@ -315,41 +315,27 @@ func TestSyncUsesSettingsSnapshot(t *testing.T) {
 // up, not counted as the daily automatic merge) instead of asking for Repair.
 func TestUpgradeFilterChangeMergesOnce(t *testing.T) {
 	e, fr, f := syncRig(t, false)
-	old := strings.TrimSuffix(filtersText(e.cfg, f), backupFilter+"\n") // what 0.5 wrote
+	old := strings.TrimPrefix(filtersText(e.cfg, f), backupFilter+"\n") // what 0.5 wrote
 	_ = os.WriteFile(e.cfg.filtersPath(f), []byte(old), 0o600)
 	_ = os.WriteFile(filepath.Join(e.cfg.Local(f), "a.txt"), []byte("x"), 0o600)
 	fr.lsf("a.txt\n")
-	fr.bisync("ERROR : Bisync critical error: filters file has changed (must run --resync): /x/filters.txt\n"+
-		"ERROR : Bisync aborted. Error is retryable without --resync due to --resilient mode.", 1)
-	// The fake answers every bisync the same way, so the merge "fails" too; what matters is
-	// that a backed-up merge is tried, once, and the daily automatic merge is untouched.
-	e.syncFolder(f, modeNormal)
+	fr.bisync("", 0)
+	if !e.syncFolder(f, modeNormal) || state(e, f).State != StOK {
+		t.Fatalf("after upgrade: %+v", state(e, f))
+	}
 	c := fr.calls()
-	if strings.Count(c, "--resync") < 1 || !strings.Contains(c, "--backup-dir1") || !strings.Contains(c, "--backup-dir2") {
-		t.Fatalf("no backed-up merge: %s", c)
+	if strings.Count(c, "--resync ") != 1 || !strings.Contains(c, "--backup-dir1") || !strings.Contains(c, "--backup-dir2") {
+		t.Fatalf("expected one backed-up merge: %s", c)
 	}
-	if exists(e.cfg.statePath(f, ".auto-merge")) {
-		t.Error("the upgrade merge used the daily automatic merge")
+	if exists(e.cfg.statePath(f, ".auto-merge")) || exists(e.cfg.statePath(f, ".filters-upgraded")) {
+		t.Error("upgrade merge left a marker")
 	}
-	if exists(e.cfg.statePath(f, ".filters-upgraded")) {
-		t.Error("the upgrade merge would be tried again")
-	}
-	// Next time (still failing) it's an ordinary Repair, not another merge.
+
+	// Subsequent runs keep using the new filters.
 	fr.reset()
 	e.syncFolder(f, modeNormal)
 	if strings.Contains(fr.calls(), "--resync") {
 		t.Errorf("merged twice: %s", fr.calls())
-	}
-	if s := state(e, f); s.State != StNeedsRepair {
-		t.Errorf("state: %+v", s)
-	}
-
-	// Success path: marker cleared, folder OK.
-	_ = os.Remove(e.cfg.statePath(f, ".needs-repair"))
-	_ = os.WriteFile(e.cfg.filtersPath(f), []byte(old), 0o600)
-	fr.bisync("", 0)
-	if !e.syncFolder(f, modeNormal) || state(e, f).State != StOK {
-		t.Errorf("after upgrade: %+v", state(e, f))
 	}
 
 	// The user's own excludes changed too: that's a Repair, never automatic.
@@ -364,6 +350,7 @@ func TestUpgradeFilterChangeMergesOnce(t *testing.T) {
 	_ = os.Remove(e.cfg.statePath(f, ".needs-repair"))
 	_ = os.WriteFile(e.cfg.filtersPath(f), []byte(old), 0o600)
 	_ = os.Remove(filepath.Join(e.cfg.Local(f), "a.txt"))
+	fr.bisync("", 0)
 	fr.reset()
 	e.syncFolder(f, modeNormal)
 	if strings.Contains(fr.calls(), "--resync") || state(e, f).Detail != missingLocalText("Docs") {
@@ -375,6 +362,9 @@ func TestUpgradeFilterChangeMergesOnce(t *testing.T) {
 func TestUnkeepMissingLocalCopy(t *testing.T) {
 	e, fr, f := syncRig(t, false)
 	_ = os.RemoveAll(e.cfg.Local(f))
+	if err := os.WriteFile(e.cfg.conflictsPath(f), []byte("[]"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	if _, err := e.Unkeep("Docs", func(err error) { done <- err }); err != nil {
 		t.Fatal(err)
@@ -385,7 +375,7 @@ func TestUnkeepMissingLocalCopy(t *testing.T) {
 	if strings.Contains(fr.calls(), "bisync") {
 		t.Errorf("synced: %s", fr.calls())
 	}
-	if len(e.config().Kept) != 0 || exists(e.cfg.statePath(f, ".initialised")) {
+	if len(e.config().Kept) != 0 || exists(e.cfg.statePath(f, ".initialised")) || exists(e.cfg.conflictsPath(f)) {
 		t.Errorf("still kept: %+v", e.config().Kept)
 	}
 }

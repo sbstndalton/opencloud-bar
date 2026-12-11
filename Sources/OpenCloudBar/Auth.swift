@@ -76,6 +76,14 @@ enum Auth {
         scheme == "https" || (scheme == "http" && ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host.lowercased()))
     }
 
+    /// An address the server gave (or the configured one) that is safe to hand to the browser:
+    /// https, or plain http to this Mac only. Anything else (file:, a custom scheme…) is nil.
+    static func browserURL(_ s: String?) -> URL? {
+        guard let s, let u = URL(string: s.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = u.host, !host.isEmpty, secureOrLoopback(u.scheme?.lowercased(), host) else { return nil }
+        return u
+    }
+
     struct Discovery: Decodable {
         var issuer: String
         var authorization_endpoint: String
@@ -137,7 +145,12 @@ enum Auth {
         var error_description: String?
     }
 
-    private struct OAuthError: Error { var code: String; var status: Int }
+    struct OAuthError: LocalizedError {
+        var code: String
+        var desc: String?
+        var status: Int
+        var errorDescription: String? { "server error: \(code)\(desc.map { " (\($0))" } ?? "") (HTTP \(status))" }
+    }
 
     private static func postToken(_ endpoint: String, _ form: [String: String]) async throws -> (access: String, refresh: String?, expiry: Date) {
         guard let u = URL(string: endpoint) else { throw AuthError.message("Invalid token endpoint") }
@@ -153,7 +166,8 @@ enum Auth {
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let tr = try? JSONDecoder().decode(TokenResponse.self, from: data)
         if status != 200 || tr?.error != nil {
-            throw OAuthError(code: tr?.error ?? "http_\(status)", status: status)
+            let desc = tr?.error_description.flatMap { $0.isEmpty ? nil : String($0.prefix(200)) }
+            throw OAuthError(code: tr?.error ?? "http_\(status)", desc: desc, status: status)
         }
         guard let access = tr?.access_token, !access.isEmpty else {
             throw AuthError.message("The server's token response had no access token")
@@ -217,7 +231,7 @@ enum Auth {
         guard let u = URL(string: endpoint) else { throw AuthError.message("Invalid userinfo endpoint") }
         var req = URLRequest(url: u); req.timeoutInterval = 20
         req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DavHistory.session.data(for: req)   // no redirects: the token stays with the server
         guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw AuthError.message("Couldn't read your account from the server") }
         guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let name = o["preferred_username"] as? String, !name.isEmpty else {
@@ -302,20 +316,30 @@ enum Auth {
         return s
     }
 
+    /// A private temporary file, then one rename: auth.json is never half written or readable by others.
     static func writeState(_ s: AuthState) throws {
-        try FileManager.default.createDirectory(at: Config.supportURL, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: Config.supportURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let tmp = authURL.appendingPathExtension("tmp")
-        FileManager.default.createFile(atPath: tmp.path, contents: try enc.encode(s), attributes: [.posixPermissions: 0o600])
-        _ = try FileManager.default.replaceItemAt(authURL, withItemAt: tmp)
+        let tmp = authURL.appendingPathExtension("tmp-\(getpid())")
+        try? fm.removeItem(at: tmp)
+        guard fm.createFile(atPath: tmp.path, contents: try enc.encode(s), attributes: [.posixPermissions: 0o600]) else {
+            throw AuthError.message("Couldn't save the sign-in state")
+        }
+        chmod(tmp.path, 0o600)
+        guard rename(tmp.path, authURL.path) == 0 else {
+            try? fm.removeItem(at: tmp)
+            throw AuthError.message("Couldn't save the sign-in state (\(String(cString: strerror(errno))))")
+        }
+        chmod(authURL.path, 0o600)
     }
 
     /// Under the sign-in lock, so a refresh running in a `--token` process can't write its
     /// (older account's) state over the new sign-in, or delete the new refresh token.
     private static func store(_ r: LoginResult) async throws {
-        try await lock()
-        defer { unlock() }
+        let fd = try await lock()
+        defer { unlock(fd) }
         let s = AuthState(serverURL: r.serverURL, issuer: r.issuer, username: r.username, tokenEndpoint: r.tokenEndpoint,
                           accessToken: r.access, expiry: r.expiry)
         try writeRefresh(r.refresh)   // replaces any earlier account's token
@@ -331,8 +355,8 @@ enum Auth {
     /// Forgets the sign-in on this Mac. (The discovery document lists no revocation endpoint.)
     static func logout() async {
         // Under the sign-in lock, so a refresh already in flight can't write the files back.
-        let locked = (try? await lock()) != nil
-        defer { if locked { unlock() } }
+        let fd = try? await lock()
+        defer { if let fd { unlock(fd) } }
         if let s = readState(), readRefresh() == nil {
             // Not moved to the file yet: the token may still be in the Keychain. Deleting can
             // also wait for a permission prompt, so it runs in the background.
@@ -346,24 +370,29 @@ enum Auth {
 
     // MARK: access token for rclone
 
-    /// Cross-process lock (also used by `--token` processes): a file created exclusively, with
-    /// stale locks removed after 90 s (longer than a refresh can take).
-    private static func lock() async throws {
-        try FileManager.default.createDirectory(at: Config.supportURL, withIntermediateDirectories: true)
+    /// Cross-process lock (also used by `--token` processes): flock(2) on a lock file that stays
+    /// in place. The kernel drops the lock when its holder exits or crashes, so there are no stale
+    /// locks to guess about and no file to delete (which raced with the next locker). Each call
+    /// opens its own descriptor, so callers in the same process exclude each other too. Returns
+    /// the descriptor to pass to unlock.
+    private static func lock() async throws -> Int32 {
+        try FileManager.default.createDirectory(at: Config.supportURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw AuthError.message("Couldn't lock the sign-in files") }
         let deadline = Date().addingTimeInterval(45)
-        while true {
-            let fd = open(lockURL.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
-            if fd >= 0 { close(fd); return }
-            if errno != EEXIST { throw AuthError.message("Couldn't lock the sign-in files") }
-            if let m = (try? FileManager.default.attributesOfItem(atPath: lockURL.path))?[.modificationDate] as? Date,
-               Date().timeIntervalSince(m) > 90 {
-                try? FileManager.default.removeItem(at: lockURL); continue
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EINTR else {
+                close(fd); throw AuthError.message("Couldn't lock the sign-in files")
             }
-            if Date() > deadline { throw AuthError.message("Timed out waiting for another refresh of the sign-in") }
-            try await Task.sleep(nanoseconds: 100_000_000)
+            if Date() > deadline { close(fd); throw AuthError.message("Timed out waiting for another refresh of the sign-in") }
+            do { try await Task.sleep(nanoseconds: 100_000_000) } catch { close(fd); throw error }
         }
+        return fd
     }
-    private static func unlock() { try? FileManager.default.removeItem(at: lockURL) }
+    private static func unlock(_ fd: Int32) {
+        flock(fd, LOCK_UN)
+        close(fd)
+    }
 
     /// An access token valid for at least a minute: the cached one, else refreshed (once, even
     /// when several rclone processes ask together). A missing or revoked sign-in throws `.signedOut`.
@@ -375,8 +404,8 @@ enum Auth {
         guard let first = readState(), first.serverURL == want else { throw AuthError.signedOut }
         if fresh(first), let t = first.accessToken { return t }
 
-        try await lock()
-        defer { unlock() }
+        let fd = try await lock()
+        defer { unlock(fd) }
         // Someone else may have refreshed while we waited.
         guard var st = readState(), st.serverURL == want else { throw AuthError.signedOut }
         if fresh(st), let t = st.accessToken { return t }

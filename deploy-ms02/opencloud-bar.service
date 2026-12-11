@@ -7,6 +7,7 @@ ExecStart=%h/bin/opencloud-bar run --no-tray
 Restart=on-failure
 RestartSec=30
 KillSignal=SIGTERM
+KillMode=mixed
 TimeoutStopSec=180
 # No MemoryMax on this service: the app itself is small, and a limit here would also cover
 # rclone (bisync holds the listings in memory), so systemd would kill the whole service

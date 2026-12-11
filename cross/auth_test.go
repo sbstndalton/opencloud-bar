@@ -449,13 +449,57 @@ func TestSignedOutCases(t *testing.T) {
 	if _, err := accessToken("https://other.example.com"); !errors.Is(err, errSignedOut) {
 		t.Fatalf("different server: %v", err)
 	}
-	logout()
+	if err := logout(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := accessToken(f.srv.URL); !errors.Is(err, errSignedOut) {
 		t.Fatalf("after logout: %v", err)
 	}
 	cfg, _ := loadConfig()
 	if haveCredentials(cfg) {
 		t.Fatal("credentials survive logout")
+	}
+}
+
+func TestSignInAndLogoutWaitForTheAuthFileLock(t *testing.T) {
+	testEnv(t)
+	server := "https://cloud.example.test"
+	signIn := &loginResult{ServerURL: server, Disc: discovery{Issuer: server}, Username: "sam", Refresh: "new"}
+	for _, tc := range []struct {
+		name string
+		op   func() error
+	}{
+		{"sign in", func() error { return storeSignIn(signIn) }},
+		{"sign out", logout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unlock, err := lockFile(authLockFile())
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				close(started)
+				done <- tc.op()
+			}()
+			<-started
+			select {
+			case err := <-done:
+				unlock()
+				t.Fatalf("auth mutation completed while another process held the lock: %v", err)
+			case <-time.After(50 * time.Millisecond):
+				unlock()
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("auth mutation didn't finish after the lock was released")
+			}
+		})
 	}
 }
 
@@ -514,6 +558,12 @@ func TestLockFileExcludesOthers(t *testing.T) {
 func TestRefreshTokenFileFallback(t *testing.T) {
 	testEnv(t)
 	keyring.MockInitWithError(errors.New("no secret service"))
+	if err := os.MkdirAll(appDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refreshFallback(), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := saveRefreshToken("issuer|u", "tok-1"); err != nil {
 		t.Fatal(err)
 	}

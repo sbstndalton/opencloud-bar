@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,8 +30,10 @@ import (
 // rclone doesn't say which way a file is going, so a Transfer carries no direction.
 
 var (
-	statsStartRe = regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE:\s*$`)
-	statsFilesRe = regexp.MustCompile(`^Transferred:\s+(\d+) / (\d+), `)
+	statsStartRe    = regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE:\s*$`)
+	statsProgressRe = regexp.MustCompile(`^\s*(Transferred|Checks|Deleted|Renamed|Server Side [^:]+):\s+([^/,]+)`)
+	statsListedRe   = regexp.MustCompile(`(?:^|, )Listed[ :]+(\d+)`)
+	statsFilesRe    = regexp.MustCompile(`^Transferred:\s+(\d+) / (\d+), `)
 	// The name may hold ": ", ", " and "45%": the tail (percent, size, speed, ETA) is what is matched,
 	// from the last colon that is followed by one.
 	transferRe     = regexp.MustCompile(`^\s*\*\s+(.*):\s*(\d{1,3})%\s*/\s*([^,]+),\s*([^,]+),\s*(\S.*?)\s*$`)
@@ -66,8 +69,11 @@ func parseTransfer(text string) (Transfer, bool) {
 }
 
 type statsFilter struct {
-	w       io.Writer // may be nil
-	onFiles func(done int)
+	w                 io.Writer       // may be nil
+	progress          chan<- struct{} // progress independent of elapsed time, speeds and ETA
+	progressCounts    map[string]string
+	progressTransfers map[string]int
+	onFiles           func(done int)
 	// onTransfers gets the files in flight once per progress block (empty when none); may be nil.
 	onTransfers func([]Transfer)
 	folder      string            // the kept folder's key, put on each Transfer
@@ -114,6 +120,7 @@ func (s *statsFilter) line(b []byte) {
 	text := strings.TrimRight(string(b), "\r\n")
 	if s.inStats {
 		if strings.TrimSpace(text) == "" {
+			s.noteTransferProgress()
 			s.inStats, s.inXfers = false, false
 			if s.onTransfers != nil {
 				s.onTransfers(s.xfers)
@@ -126,9 +133,12 @@ func (s *statsFilter) line(b []byte) {
 				t.Folder = s.folder
 				s.xfers = append(s.xfers, t)
 			}
-		} else if m := statsFilesRe.FindStringSubmatch(text); m != nil && s.onFiles != nil {
-			n, _ := strconv.Atoi(m[1])
-			s.onFiles(n)
+		} else {
+			s.noteStatsProgress(text)
+			if m := statsFilesRe.FindStringSubmatch(text); m != nil && s.onFiles != nil {
+				n, _ := strconv.Atoi(m[1])
+				s.onFiles(n)
+			}
 		}
 		return
 	}
@@ -136,11 +146,66 @@ func (s *statsFilter) line(b []byte) {
 		s.inStats = true
 		return
 	}
+	if strings.TrimSpace(text) != "" {
+		s.signalProgress()
+	}
 	if s.onLine != nil {
 		s.onLine(text)
 	}
 	if s.w != nil {
 		_, _ = s.w.Write(b)
+	}
+}
+
+// Only changing counters count as progress. The scheduled stats blocks can keep
+// printing indefinitely while a listing request or transfer is stuck.
+func (s *statsFilter) noteStatsProgress(text string) {
+	if s.progress == nil {
+		return
+	}
+	note := func(key, value string) {
+		if s.progressCounts == nil {
+			s.progressCounts = make(map[string]string)
+		}
+		if s.progressCounts[key] != value {
+			s.progressCounts[key] = value
+			s.signalProgress()
+		}
+	}
+	if m := statsProgressRe.FindStringSubmatch(text); m != nil {
+		key, value := m[1], strings.TrimSpace(m[2])
+		if key == "Transferred" && statsFilesRe.MatchString(text) {
+			key = "Transferred files"
+		}
+		note(key, value)
+	}
+	if m := statsListedRe.FindStringSubmatch(text); m != nil {
+		note("Listed", m[1])
+	}
+}
+
+// Compare just the files and their percentages, independent of stats order, speeds and ETAs.
+func (s *statsFilter) noteTransferProgress() {
+	if s.progress == nil {
+		return
+	}
+	var transfers map[string]int
+	if len(s.xfers) > 0 {
+		transfers = make(map[string]int, len(s.xfers))
+		for _, t := range s.xfers {
+			transfers[t.Name] = t.Percent
+		}
+	}
+	if !maps.Equal(transfers, s.progressTransfers) {
+		s.progressTransfers = transfers
+		s.signalProgress()
+	}
+}
+
+func (s *statsFilter) signalProgress() {
+	select {
+	case s.progress <- struct{}{}:
+	default:
 	}
 }
 

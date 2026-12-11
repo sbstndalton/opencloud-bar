@@ -131,9 +131,7 @@ struct FoldersPage: View {
     }
 
     private var browserURL: URL? {
-        if let w = store.account?.webURL, let u = URL(string: w) { return u }
-        guard let s = model.config.serverURL, !s.isEmpty else { return nil }
-        return URL(string: s)
+        Auth.browserURL(store.account?.webURL) ?? Auth.browserURL(model.config.serverURL)
     }
 
     var body: some View {

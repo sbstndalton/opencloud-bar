@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -223,17 +224,28 @@ type lsjsonEntry struct {
 	IsDir   bool
 }
 
+const pendingListTimeout = 3 * time.Hour
+
 // listNow lists one side as it is now, with the folder's excludes.
-func listNow(cfg Config, filters, target string) (map[string]listEntry, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+func (e *Engine) listNow(ctx context.Context, cfg Config, filters, target string) (map[string]listEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, pendingListTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cfg.Rclone(), "lsjson", "-R", "--no-mimetype", "--filter-from", filters, target)
+	cmd := exec.CommandContext(ctx, cfg.Rclone(), "lsjson", "-R", "--no-mimetype", "--filter-from", filters,
+		"--checkers", strconv.Itoa(cfg.syncCheckers()), "--color", "NEVER", target)
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = envFor(cfg)
 	hideWindow(cmd)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("couldn't list %s: %v: %s", target, err, strings.TrimSpace(lastLine(errb.String())))
+	done, err := e.startCommand(cmd)
+	if err == nil {
+		err = <-done
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return nil, fmt.Errorf("couldn't list %s: %w: %s", target, err, strings.TrimSpace(lastLine(errb.String())))
 	}
 	var list []lsjsonEntry
 	if err := json.Unmarshal(out.Bytes(), &list); err != nil {
@@ -255,7 +267,7 @@ func lastLine(s string) string {
 }
 
 // pendingFor checks one folder: its last listings against both sides now.
-func pendingFor(r folderRun) (pendingDeletions, error) {
+func (e *Engine) pendingFor(r folderRun) (pendingDeletions, error) {
 	p1, p2, ok := findListings(r.work)
 	if !ok {
 		return pendingDeletions{}, errors.New("no sync history to compare with")
@@ -268,15 +280,25 @@ func pendingFor(r folderRun) (pendingDeletions, error) {
 	if err != nil {
 		return pendingDeletions{}, err
 	}
-	now1, err := listNow(r.cfg, r.filters, r.local)
-	if err != nil {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	var lists [2]map[string]listEntry
+	var wg sync.WaitGroup
+	for i, target := range []string{r.local, r.cfg.RemoteFor(r.f) + r.f.Path} {
+		wg.Go(func() {
+			list, err := e.listNow(ctx, r.cfg, r.filters, target)
+			if err != nil {
+				cancel(err)
+				return
+			}
+			lists[i] = list
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
 		return pendingDeletions{}, err
 	}
-	now2, err := listNow(r.cfg, r.filters, r.cfg.RemoteFor(r.f)+r.f.Path)
-	if err != nil {
-		return pendingDeletions{}, err
-	}
-	return comparePending(last1, last2, now1, now2)
+	return comparePending(last1, last2, lists[0], lists[1])
 }
 
 // approvedOnly keeps the deletions the user saw and agreed to (found again now).
@@ -370,7 +392,7 @@ func (e *Engine) CheckDeletions(path string) (pendingDeletions, error) {
 	tmp.Close()
 	defer os.Remove(tmp.Name())
 	r.filters = tmp.Name()
-	p, err := pendingFor(r)
+	p, err := e.pendingFor(r)
 	if err != nil {
 		return p, err
 	}
@@ -414,7 +436,7 @@ func (e *Engine) excludesRecoverDue(f KeptFolder) bool {
 // says what would come back.
 func (e *Engine) recoverExcludes(r folderRun, reason string) bool {
 	f := r.f
-	p, err := pendingFor(r)
+	p, err := e.pendingFor(r)
 	if err != nil {
 		e.logLine("%s: parked after an excludes change; can't check for deletions (%v); waiting for Repair", f.Path, err)
 		e.setState(f, StNeedsRepair, reason)
@@ -465,7 +487,7 @@ func (e *Engine) keepDeletions(r folderRun) error {
 	if !ok {
 		return errors.New("no check to go by")
 	}
-	now, err := pendingFor(r)
+	now, err := e.pendingFor(r)
 	if err != nil {
 		return err
 	}
