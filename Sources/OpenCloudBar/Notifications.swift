@@ -93,7 +93,7 @@ struct NotePlanner {
                         body: detail("Open Settings ▸ Kept Folders and choose Repair."), page: .folders)
         case "deletion":
             return Note(title: one ? "Large deletion blocked in “\(names[0])”" : "Large deletions blocked in \(names.count) folders",
-                        body: "More than half of the files were deleted \(side(fs)). Check, then allow the deletion or restore the files." + list,
+                        body: "A deletion \(side(fs)) exceeded the 25% safety limit. Check, then allow the deletion or restore the files." + list,
                         page: .folders)
         default:
             return Note(title: one ? "Sync failed for “\(names[0])”" : "Sync failed for \(names.count) folders",
@@ -194,6 +194,25 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             self.model?.openSettings(raw.flatMap(SettingsPage.init(rawValue:)))
             completionHandler()
         }
+    }
+}
+
+extension AppModel {
+    /// From tick(), at most once a minute: whether macOS refused this app's notifications (the
+    /// menu then says so). Reading the status never asks for permission.
+    func refreshNotificationStatus() {
+        guard Date().timeIntervalSince(notificationStatusAt) >= 60 else { return }
+        notificationStatusAt = Date()
+        Task {
+            let denied = await Notifier.status() == .denied
+            if notificationsDenied != denied { notificationsDenied = denied }
+        }
+    }
+
+    /// System Settings ▸ Notifications, at this app.
+    func openNotificationSettings() {
+        if let u = Notifier.settingsURL { NSWorkspace.shared.open(u) }
+        notificationStatusAt = .distantPast   // read again soon after the user comes back
     }
 }
 

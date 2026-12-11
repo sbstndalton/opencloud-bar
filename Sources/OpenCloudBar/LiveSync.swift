@@ -461,8 +461,20 @@ final class FolderEventStream {
         rootID = Self.identity(resolved)
         box = Box(key: key, rootPath: resolved, generation: generation, any: any, top: top, deliver: deliver)
         queue = DispatchQueue(label: "OpenCloudBar.fsevents.\(generation)")
-        var ctx = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
-                                       retain: nil, release: nil, copyDescription: nil)
+        // CoreServices retains the box for as long as the stream lives (and releases it on the
+        // stream's last release), so a callback already in flight when stop()/deinit runs never
+        // sees a freed box.
+        var ctx = FSEventStreamContext(
+            version: 0, info: Unmanaged.passUnretained(box).toOpaque(),
+            retain: { ptr in
+                guard let ptr else { return nil }
+                return UnsafeRawPointer(Unmanaged<FolderEventStream.Box>.fromOpaque(ptr).retain().toOpaque())
+            },
+            release: { ptr in
+                guard let ptr else { return }
+                Unmanaged<FolderEventStream.Box>.fromOpaque(ptr).release()
+            },
+            copyDescription: nil)
         let cb: FSEventStreamCallback = { _, info, n, paths, flags, ids in
             guard let info else { return }
             let box = Unmanaged<FolderEventStream.Box>.fromOpaque(info).takeUnretainedValue()

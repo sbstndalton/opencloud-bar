@@ -208,9 +208,7 @@ struct AccountPage: View {
     }
 
     private var webURL: URL? {
-        if let w = store.account?.webURL, let u = URL(string: w) { return u }
-        guard let s = model.config.serverURL, !s.isEmpty else { return nil }
-        return URL(string: s)
+        Auth.browserURL(store.account?.webURL) ?? Auth.browserURL(model.config.serverURL)
     }
 
     var body: some View {
@@ -316,6 +314,8 @@ struct SyncPage: View {
         (1800, "Every 30 minutes"), (3600, "Every hour"),
     ]
     private static let parallel: [(value: Int, label: String)] = [(1, "1"), (2, "2"), (3, "3"), (4, "4")]
+    private static let transfers: [(value: Int, label: String)] = [(1, "1"), (2, "2"), (4, "4"), (8, "8"), (16, "16")]
+    private static let checkers: [(value: Int, label: String)] = [(4, "4"), (8, "8"), (12, "12"), (16, "16"), (24, "24"), (32, "32")]
 
     var body: some View {
         Form {
@@ -339,6 +339,14 @@ struct SyncPage: View {
                 ChoicePicker(title: "Folders synced at once", choices: Self.parallel, current: model.config.parallel,
                              customLabel: { "\($0)" }) { v in
                     Task { error = await model.updateConfig { $0.syncParallel = v == 2 ? nil : v } }
+                }
+                ChoicePicker(title: "Files moved at once (per folder)", choices: Self.transfers, current: model.config.syncTransfers,
+                             customLabel: { "\($0)" }) { v in
+                    Task { error = await model.updateConfig { $0.transfers = v == 4 ? nil : v } }
+                }
+                ChoicePicker(title: "Files checked at once (per folder)", choices: Self.checkers, current: model.config.syncCheckers,
+                             customLabel: { "\($0)" }) { v in
+                    Task { error = await model.updateConfig { $0.checkers = v == 12 ? nil : v } }
                 }
                 Text("Folders with a change sync first. A folder whose sync takes more than half the interval syncs less often on the interval (changes still sync it).")
                     .font(.caption).foregroundStyle(.secondary)

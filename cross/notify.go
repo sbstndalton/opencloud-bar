@@ -135,7 +135,7 @@ func folderNoteText(kind string, fs []FolderStatus) note {
 			detail("Open Settings ▸ Folders and choose Repair. " + list), "folders"}
 	case "deletion":
 		return note{plural(names, "Large deletion blocked in “%s”", "Large deletions blocked in %d folders"),
-			"More than half of the files were deleted " + deletionSide(fs, one) + ". Check, then allow the deletion or restore the files. " + ifMany(one, list), "folders"}
+			"A deletion exceeded the 25% safety limit " + deletionSide(fs, one) + ". Check, then allow the deletion or restore the files. " + ifMany(one, list), "folders"}
 	}
 	return note{plural(names, "Sync failed for “%s”", "Sync failed for %d folders"), detail("OpenCloud Bar tries again at the next sync. " + list), "folders"}
 }

@@ -72,7 +72,7 @@ func TestExcludesChangeMergesAutomatically(t *testing.T) {
 	if _, err := applyConfigPatch(configPatch{KeptSubfolders: map[string]map[string]bool{"Docs": {"Big": false}}}); err != nil {
 		t.Fatal(err)
 	}
-	fr.bisync("ERROR : Bisync critical error: filters file has changed (must run --resync): /x\n", 1)
+	fr.bisync("", 0)
 	fr.reset()
 	if err := e.Reload(); err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func TestExcludesChangeMergesAutomatically(t *testing.T) {
 	if exists(cfg.statePath(f, ".auto-merge")) {
 		t.Error("counted as the daily automatic merge")
 	}
-	if b, _ := os.ReadFile(cfg.filtersPath(f)); !strings.HasPrefix(string(b), "- /Big/**\n") {
+	if b, _ := os.ReadFile(cfg.filtersPath(f)); !strings.HasPrefix(string(b), backupFilter+"\n- /Big/**\n") {
 		t.Errorf("filters: %s", b)
 	}
 	// A reload with nothing changed merges nothing.
@@ -132,7 +132,7 @@ func TestQueuedRunUsesSettingsSavedDuringSync(t *testing.T) {
 			nf = k
 		}
 	}
-	if b, _ := os.ReadFile(e.config().filtersPath(nf)); !strings.HasPrefix(string(b), "- *.psd\n") {
+	if b, _ := os.ReadFile(e.config().filtersPath(nf)); !strings.HasPrefix(string(b), backupFilter+"\n- *.psd\n") {
 		t.Errorf("queued run used old settings: %q", b)
 	}
 }

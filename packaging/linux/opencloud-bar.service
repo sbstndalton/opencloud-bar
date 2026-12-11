@@ -8,6 +8,7 @@ ExecStart=/usr/bin/opencloud-bar run --no-tray
 Restart=on-failure
 RestartSec=30
 KillSignal=SIGTERM
+KillMode=mixed
 TimeoutStopSec=180
 # No MemoryMax: rclone's memory grows with the size of the kept folders (bisync holds the
 # listings in memory) and with the drive's transfers. A hard limit made systemd kill the whole

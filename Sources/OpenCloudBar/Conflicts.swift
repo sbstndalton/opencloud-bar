@@ -138,7 +138,7 @@ struct ConflictsPage: View {
                 Section { Text("No conflicts.").foregroundStyle(.secondary) }
             } else {
                 Section(rows.count == 1 ? "1 conflict copy" : "\(rows.count) conflict copies") {
-                    ForEach(rows, id: \.1.file) { f, c in
+                    ForEach(rows.map { ("\($0.0.key)\u{0}\($0.1.file)", $0.0, $0.1) }, id: \.0) { _, f, c in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(c.file).font(.body.monospaced()).textSelection(.enabled)
                             Text("In “\(f.displayName)” · modified \(c.modified.formatted(date: .abbreviated, time: .shortened)) · \(ByteCountFormatter.string(fromByteCount: c.size, countStyle: .file))")

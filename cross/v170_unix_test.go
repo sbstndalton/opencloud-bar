@@ -197,7 +197,7 @@ func TestPacing(t *testing.T) {
 		{150 * time.Second, iv}, // exactly half: not paced
 		{200 * time.Second, 400 * time.Second},
 		{4 * time.Minute, 8 * time.Minute},
-		{20 * time.Minute, 15 * time.Minute}, // 3 × the interval
+		{20 * time.Minute, 40 * time.Minute},
 	} {
 		if got := pacedInterval(c.dur, iv); got != c.want {
 			t.Errorf("pacedInterval(%v, %v) = %v, want %v", c.dur, iv, got, c.want)
@@ -206,11 +206,11 @@ func TestPacing(t *testing.T) {
 	if got := pacedInterval(25*time.Minute, time.Hour); got != time.Hour {
 		t.Errorf("long interval: %v", got)
 	}
-	if got := pacedInterval(50*time.Minute, time.Hour); got != time.Hour { // min(100, 30, 180) < interval
+	if got := pacedInterval(50*time.Minute, time.Hour); got != 100*time.Minute {
 		t.Errorf("never under the interval: %v", got)
 	}
-	if got := pacedInterval(20*time.Minute, 15*time.Minute); got != 30*time.Minute {
-		t.Errorf("30 min cap: %v", got)
+	if got := pacedInterval(4*time.Hour, 15*time.Minute); got != 6*time.Hour {
+		t.Errorf("six hour cap: %v", got)
 	}
 	// A big folder is skipped by the timer until its paced time; Sync Now still syncs it.
 	e, fr := parRig(t, 2)

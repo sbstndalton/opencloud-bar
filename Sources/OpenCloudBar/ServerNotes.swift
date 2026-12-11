@@ -25,6 +25,8 @@ struct ServerNote: Equatable {
 enum ServerNotes {
     static let every: TimeInterval = 3 * 60
     static let maxBackoff: TimeInterval = 30 * 60
+    /// The server keeps failing (502s, timeouts): wait up to 2 hours between tries.
+    static let maxServerBackoff: TimeInterval = 2 * 3600
     static let maxSeen = 500
     static let maxToasts = 5
     static let path = "/ocs/v2.php/apps/notifications/api/v1/notifications"
@@ -32,7 +34,10 @@ enum ServerNotes {
     enum Fetch {
         case notes([ServerNote])
         case gone              // 404: the service isn't deployed
-        case failed(String)
+        case signedOut         // the sign-in is gone (not a refresh that failed for a while)
+        /// A failure; `server`: the server or the network had trouble (5xx, no answer, a token
+        /// refresh that didn't get through), which backs off longer.
+        case failed(String, server: Bool)
     }
 
     /// The server's answer. An empty body is no notifications, null data too; entries without an
@@ -41,6 +46,17 @@ enum ServerNotes {
         if String(decoding: data.prefix(1 << 21), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return [] }
         guard let doc = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let ocs = doc["ocs"] as? [String: Any] else { return nil }
+        // As parseSrvNotes in cross/servernotes.go: an OCS error status is not "no notifications".
+        if let meta = ocs["meta"] as? [String: Any] {
+            if let raw = meta["statuscode"], !(raw is NSNull) {
+                let code: Int?
+                if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { code = n.intValue }
+                else if let s = raw as? String { code = s.isEmpty ? 100 : Int(s.trimmingCharacters(in: .whitespaces)) }
+                else { code = nil }
+                guard let code, code == 100 || (200..<300).contains(code) else { return nil }
+            }
+            if let status = meta["status"] as? String, !status.isEmpty, status.lowercased() != "ok" { return nil }
+        }
         if ocs["data"] == nil || ocs["data"] is NSNull { return [] }
         guard let list = ocs["data"] as? [[String: Any]] else { return nil }
         var out: [ServerNote] = []
@@ -71,11 +87,11 @@ enum ServerNotes {
     }
 
     /// The wait after `fails` errors in a row: 6 minutes, doubling, up to 30.
-    static func backoff(fails: Int) -> TimeInterval {
+    static func backoff(fails: Int, cap: TimeInterval = maxBackoff) -> TimeInterval {
         var d = every
         var i = 0
-        while i < fails, d < maxBackoff { d *= 2; i += 1 }
-        return min(d, maxBackoff)
+        while i < fails, d < cap { d *= 2; i += 1 }
+        return min(d, cap)
     }
 
     /// Server text made safe to show: no control characters, one line, at most `max` characters.
@@ -120,17 +136,21 @@ enum ServerNotes {
     /// One GET to the configured server (the no-redirect session: the token never leaves it).
     static func fetch(_ c: Config) async -> Fetch {
         guard let base = try? Auth.normalizeServerURL(c.serverURL ?? ""),
-              let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path + "?format=json"),
-              let token = try? await Auth.accessToken(serverURL: c.serverURL ?? "") else { return .failed("not signed in") }
+              let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path + "?format=json")
+        else { return .failed("the server address isn't valid", server: false) }
+        let token: String
+        do { token = try await Auth.accessToken(serverURL: c.serverURL ?? "") }
+        catch AuthError.signedOut { return .signedOut }
+        catch { return .failed("couldn't refresh the sign-in (\(error.localizedDescription))", server: true) }
         guard let (data, code) = try? await DavHistory.request("GET", url, token: token, headers: ["Accept": "application/json"]) else {
-            return .failed("the server didn't answer")
+            return .failed("the server didn't answer", server: true)
         }
         switch code {
         case 200:
-            guard let notes = parse(data) else { return .failed("the server's answer wasn't what was expected") }
+            guard let notes = parse(data) else { return .failed("the server's answer wasn't what was expected", server: false) }
             return .notes(notes)
         case 404: return .gone
-        default: return .failed("the server answered \(code)")
+        default: return .failed("the server answered \(code)", server: code >= 500)
         }
     }
 
@@ -140,7 +160,17 @@ enum ServerNotes {
         guard let p = parse(Data(json.utf8)) else { preconditionFailure("ServerNotes self-check: not parsed") }
         precondition(p == [ServerNote(id: "n1", subject: "Ann shared", message: "A share"), ServerNote(id: "42", subject: "num", message: "")], "ServerNotes self-check: \(p)")
         for ok in [#"{"ocs":{"data":null}}"#, #"{"ocs":{"data":[]}}"#, "", " \n"] { precondition(parse(Data(ok.utf8)) == [], "ServerNotes self-check: \(ok)") }
-        for bad in ["<html>", #"{"ocs":{"data":"x"}}"#, "[]"] { precondition(parse(Data(bad.utf8)) == nil, "ServerNotes self-check: accepted \(bad)") }
+        for bad in ["<html>", #"{"ocs":{"data":"x"}}"#, "[]",
+                    #"{"ocs":{"meta":{"status":"failure","statuscode":997},"data":[]}}"#,
+                    #"{"ocs":{"meta":{"statuscode":"404"},"data":[]}}"#,
+                    #"{"ocs":{"meta":{"statuscode":"x"},"data":[]}}"#,
+                    #"{"ocs":{"meta":{"status":"failure"},"data":null}}"#] {
+            precondition(parse(Data(bad.utf8)) == nil, "ServerNotes self-check: accepted \(bad)")
+        }
+        for ok in [#"{"ocs":{"meta":{"status":"ok","statuscode":200},"data":[]}}"#,
+                   #"{"ocs":{"meta":{"status":"OK","statuscode":"100"},"data":[]}}"#] {
+            precondition(parse(Data(ok.utf8)) == [], "ServerNotes self-check: refused \(ok)")
+        }
 
         func ids(_ s: String...) -> [ServerNote] { s.map { ServerNote(id: $0, subject: "s \($0)", message: "") } }
         var r = plan(seeded: false, seen: [], got: ids("a", "b"))
@@ -168,6 +198,7 @@ enum ServerNotes {
         let want: [TimeInterval] = [3, 6, 12, 24, 30, 30]
         for (i, w) in want.enumerated() { precondition(backoff(fails: i) == w * 60, "ServerNotes self-check: backoff \(i)") }
         precondition(backoff(fails: 1000) == maxBackoff, "ServerNotes self-check: backoff cap")
+        precondition(backoff(fails: 1000, cap: maxServerBackoff) == maxServerBackoff, "ServerNotes self-check: server backoff cap")
 
         let t = toasts([ServerNote(id: "1", subject: "  Ann\tshared\n“x” ", message: "line1\r\nline2\u{7}")])
         precondition(t.count == 1 && t[0].title == "Ann shared “x”" && t[0].body == "line1 line2", "ServerNotes self-check: toast \(t)")
@@ -222,11 +253,17 @@ extension AppModel {
             switch result {
             case .gone:
                 snOff = true   // quietly: this server has no such service
-            case .failed(let why):
-                Log.line("OpenCloud notifications: \(why)")
+            case .signedOut:
+                markSignedOut()
+            case .failed(let why, let server):
+                // The same error again isn't logged again (a server down for hours).
+                if why != snLastError { Log.line("OpenCloud notifications: \(why)") }
+                snLastError = why
                 snFails += 1
-                snAt = Date().addingTimeInterval(ServerNotes.backoff(fails: snFails))
+                snAt = Date().addingTimeInterval(ServerNotes.backoff(fails: snFails, cap: server ? ServerNotes.maxServerBackoff : ServerNotes.maxBackoff))
             case .notes(let got):
+                if snLastError != nil { Log.line("OpenCloud notifications: working again") }
+                snLastError = nil
                 applyServerNotes(got, config: c)
             }
         }
@@ -238,6 +275,7 @@ extension AppModel {
         snGeneration += 1
         snAt = .distantPast
         snFails = 0
+        snLastError = nil
         snOff = false
         snSeen = []
         snSeeded = false

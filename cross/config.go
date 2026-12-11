@@ -279,7 +279,7 @@ func defaultConfig() Config {
 		LocalRoot: "~/OpenCloud/Personal", MountPoint: mnt, VolumeName: "OpenCloud",
 		CacheMaxSize: "20G", CacheMaxAge: "72h", SyncIntervalSeconds: 300,
 		MinServerAvailableMiB: 8192, StateDir: filepath.Join(appDir(), "state"),
-		Transfers: 4, Checkers: 6,
+		Transfers: defaultTransfers, Checkers: defaultCheckers,
 		CommonFilters: []string{
 			"- *.tmp", "- .*.bundle.tmp", "- *~", "- .DS_Store", "- ._*", "- Thumbs.db",
 			"- .sync_*.db", "- .sync_*.db-*", "- .OpenCloudSync.log", "- .owncloudsync.log",
@@ -405,7 +405,7 @@ func expand(p string) string {
 // Configured says the settings are complete. Whether an OIDC config is also signed in is
 // the engine's business (it needs the keyring), not checked here.
 func (c Config) Configured() bool {
-	if strings.Contains(c.DavPath, "USER") {
+	if strings.HasSuffix(c.DavPath, "/dav/files/USER") {
 		return false
 	}
 	if c.OIDC() {
@@ -587,9 +587,74 @@ func overlaps(a, b string) bool {
 	return ka == kb || strings.HasPrefix(ka, kb+"/") || strings.HasPrefix(kb, ka+"/")
 }
 
+func sshHostProblem(host string) error {
+	if strings.HasPrefix(host, "-") || strings.IndexFunc(host, unicode.IsSpace) >= 0 ||
+		hasControl(host) || strings.ContainsAny(host, "'\"") {
+		return errors.New("sshHost can't start with - or contain whitespace, control characters or quotes")
+	}
+	return nil
+}
+
+func filterLineHasControl(line string) bool {
+	return hasControl(line) || strings.ContainsAny(line, "\u2028\u2029")
+}
+
+func validateFilterLines(name string, lines []string) error {
+	for _, line := range lines {
+		if filterLineHasControl(line) {
+			return fmt.Errorf("%s can't contain line breaks or control characters", name)
+		}
+	}
+	return nil
+}
+
+const (
+	defaultTransfers = 4
+	defaultCheckers  = 12
+	maxTransfers     = 16
+	maxCheckers      = 32
+)
+
+func (c Config) syncTransfers() int {
+	if c.Transfers <= 0 {
+		return defaultTransfers
+	}
+	return min(c.Transfers, maxTransfers)
+}
+
+func (c Config) syncCheckers() int {
+	if c.Checkers <= 0 {
+		return defaultCheckers
+	}
+	return min(c.Checkers, maxCheckers)
+}
+
+// Older settings files could contain larger values or use nonpositive values
+// for the defaults. Keep those files usable when reading or editing them.
+func (c *Config) clampSyncConcurrency() {
+	c.Transfers = min(max(c.Transfers, 0), maxTransfers)
+	c.Checkers = min(max(c.Checkers, 0), maxCheckers)
+}
+
 func (c Config) Validate() error {
+	// Zero is the unset value for these optional settings.
+	if c.Transfers < 0 || c.Transfers > maxTransfers {
+		return fmt.Errorf("transfers must be between 1 and %d", maxTransfers)
+	}
+	if c.Checkers < 0 || c.Checkers > maxCheckers {
+		return fmt.Errorf("checkers must be between 1 and %d", maxCheckers)
+	}
+	if err := sshHostProblem(c.SSHHost); err != nil {
+		return err
+	}
+	if err := validateFilterLines("commonFilters", c.CommonFilters); err != nil {
+		return err
+	}
 	states := map[string]bool{}
 	for i, f := range c.Kept {
+		if err := validateFilterLines(fmt.Sprintf("excludes for %q", f.Path), f.ExtraFilters); err != nil {
+			return err
+		}
 		if p := pathProblem(f.Path); p != "" {
 			return fmt.Errorf("kept folder %q: %s", f.Path, p)
 		}
@@ -752,6 +817,7 @@ func loadConfig() (Config, error) {
 	if err := json.Unmarshal(data, &c); err != nil {
 		return defaultConfig(), fmt.Errorf("couldn't read %s: %w", configFile(), err)
 	}
+	c.clampSyncConcurrency()
 	c.BwLimitUp, c.BwLimitDown = normBwLimit(c.BwLimitUp), normBwLimit(c.BwLimitDown) // a hand edit may say "512k"
 	if err := c.Validate(); err != nil {
 		return defaultConfig(), fmt.Errorf("settings problem: %w", err)
@@ -852,6 +918,7 @@ func editConfig(edit func(raw map[string]json.RawMessage) error) (Config, error)
 	if err := json.Unmarshal(mustJSON(raw), &next); err != nil {
 		return Config{}, fmt.Errorf("those settings don't fit the settings file: %w", err)
 	}
+	next.clampSyncConcurrency()
 	if err := next.Validate(); err != nil {
 		return Config{}, err
 	}

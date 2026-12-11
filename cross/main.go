@@ -217,7 +217,7 @@ func main() {
 		}
 		fmt.Println("Repair merges both sides: the newer copy of each file wins (the older copy is kept in .opencloud-bar-backups in OpenCloud, or in the backups folder on this computer).")
 		var chk repairCheckResult
-		if status, body, err := callRaw("GET", "/repair-check", url.Values{"path": {path}}, 35*time.Minute); err == nil && status == 200 {
+		if status, body, err := callRaw("GET", "/repair-check", url.Values{"path": {path}}, pendingListTimeout+5*time.Minute); err == nil && status == 200 {
 			_ = json.Unmarshal(body, &chk)
 		}
 		switch {
@@ -244,7 +244,7 @@ func main() {
 		}
 	case "allow-delete":
 		path := needPath()
-		fmt.Println("More than half the files were deleted on one side. This applies the deletion to the other side.")
+		fmt.Println("A deletion exceeded the 25% safety limit on one side. This applies the deletion to the other side.")
 		if askYes() {
 			if err := call("POST", "/allow-delete", url.Values{"path": {path}}, nil); err != nil {
 				fail(err)
@@ -425,18 +425,41 @@ func callRaw(method, path string, q url.Values, timeout time.Duration) (int, []b
 
 // serveAPI starts the control API. It fails if the port is taken, which means another
 // copy of opencloud-bar is already running.
-func serveAPI(e *Engine, stop func()) error {
+func serveAPI(ctx context.Context, e *Engine, stop func()) (<-chan struct{}, error) {
 	tok, err := apiToken(true)
 	if err != nil {
-		return fmt.Errorf("api token: %w", err)
+		return nil, fmt.Errorf("api token: %w", err)
 	}
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", e.config().APIPort()))
 	if err != nil {
-		return fmt.Errorf("opencloud-bar is already running (control port %d is in use)", e.config().APIPort())
+		return nil, fmt.Errorf("opencloud-bar is already running (control port %d is in use)", e.config().APIPort())
 	}
 	settingsUI.setPort(ln.Addr().(*net.TCPAddr).Port)
-	go func() { _ = http.Serve(ln, apiHandler(e, stop, tok, settingsUI)) }()
-	return nil
+	srv := &http.Server{
+		Handler:           apiHandler(e, stop, tok, settingsUI),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	serving := make(chan struct{})
+	go func() {
+		defer close(serving)
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			e.logLine("control API: %v", err)
+			stop()
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		deadline, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(deadline); err != nil {
+			_ = srv.Close()
+		}
+		<-serving
+	}()
+	return done, nil
 }
 
 // apiHandler is the whole local server: the bearer-token control API (CLI and scripts) and the
@@ -567,13 +590,9 @@ func apiHandler(e *Engine, stop func(), tok string, ui *webUI) http.Handler {
 
 func runDaemon(tray bool) {
 	e := NewEngine()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	stop := func() { cancel(); <-done }
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() { <-sig; cancel() }()
-	if err := serveAPI(e, stop); err != nil {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	if err := runDaemonEngine(ctx, e, cancel, tray); err != nil {
 		// Already running (started again from the Start menu, or a notification was clicked):
 		// show that copy's settings instead of an error.
 		if tray && call("POST", "/open-settings", nil, nil) == nil {
@@ -585,11 +604,31 @@ func runDaemon(tray bool) {
 		}
 		fail(err)
 	}
-	go func() { e.Run(ctx); close(done) }()
+}
+
+func runDaemonEngine(ctx context.Context, e *Engine, cancel context.CancelFunc, tray bool) error {
+	// The quit command polls the API until the engine has stopped and reaped its children.
+	apiCtx, apiCancel := context.WithCancel(context.Background())
+	defer apiCancel()
+	apiDone, err := serveAPI(apiCtx, e, cancel)
+	if err != nil {
+		return err
+	}
+
+	go e.Run(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-ctx.Done()
+		e.Shutdown()
+	}()
 	e.logLine("started (tray=%v)", tray)
 	if tray {
 		runTray(e, ctx, func() { cancel(); <-done })
-		return
+		cancel()
 	}
 	<-done
+	apiCancel()
+	<-apiDone
+	return nil
 }

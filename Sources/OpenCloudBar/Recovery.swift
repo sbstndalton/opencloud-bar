@@ -337,19 +337,23 @@ final class StatsFilter: @unchecked Sendable {
     private var inStats = false
     private var inXfers = false   // inside the block's "Transferring:" section
     private var xfers: [Transfer] = []
+    private var sig = ""          // this block's counts, for onProgress
     private let folder: String
     private let out: OutputBuffer
     private let log: LogStream?
     private let onLine: (@Sendable (String) -> Void)?
     private let onFiles: @Sendable (Int) -> Void
     private let onTransfers: (@Sendable ([Transfer]) -> Void)?
+    private let onProgress: (@Sendable (String) -> Void)?
 
     /// Every line but the progress blocks goes to `out`, `log` and `onLine` (Recent Changes).
     /// `onTransfers` gets the files in flight once per progress block (empty when none).
     init(into out: OutputBuffer, log: LogStream? = nil, folder: String = "", onLine: (@Sendable (String) -> Void)? = nil,
-         onTransfers: (@Sendable ([Transfer]) -> Void)? = nil, onFiles: @escaping @Sendable (Int) -> Void) {
+         onTransfers: (@Sendable ([Transfer]) -> Void)? = nil, onProgress: (@Sendable (String) -> Void)? = nil,
+         onFiles: @escaping @Sendable (Int) -> Void) {
         self.folder = folder
         self.onTransfers = onTransfers
+        self.onProgress = onProgress
         self.out = out
         self.log = log
         self.onLine = onLine
@@ -378,26 +382,50 @@ final class StatsFilter: @unchecked Sendable {
                 inStats = false
                 inXfers = false
                 onTransfers?(xfers)
+                // What moved: the counts, and each file in flight with its percentage (no speeds or ETAs).
+                onProgress?(sig + xfers.map { "|\($0.name):\($0.percent)" }.joined())
                 xfers = []
+                sig = ""
             } else if text.trimmingCharacters(in: .whitespaces) == "Transferring:" {
                 inXfers = true
             } else if inXfers {
                 if let t = Self.parseTransfer(text, folder: folder) { xfers.append(t) }
-            } else if text.hasPrefix("Transferred:") {
-                // "Transferred:   260 / 300, 87%" (files); the bytes line has units and doesn't parse.
-                let rest = text.dropFirst("Transferred:".count).trimmingCharacters(in: .whitespaces)
-                let parts = rest.split(separator: " ")
-                if parts.count >= 3, parts[1] == "/", let n = Int(parts[0]) { onFiles(n) }
+            } else if let c = Self.counter(text) {
+                sig += c + ";"
+                if text.hasPrefix("Transferred:") { filesLine(text) }
             }
             return
         }
         if text.range(of: #"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE:\s*$"#, options: .regularExpression) != nil {
             inStats = true
+            sig = ""
             return
         }
         out.append(line)
         log?.write(line)
         onLine?(text)
+    }
+
+    /// A progress block's count line without its rates: "Transferred: 1.2 GiB / 3 GiB" of
+    /// "Transferred: 1.2 GiB / 3 GiB, 40%, 10 MiB/s, ETA 3m"; nil for other lines (Elapsed time…).
+    /// "Checks: 0 / 0, -, Listed 1200" keeps its "Listed" count (a WebDAV listing's only sign of
+    /// life) as "Checks: 0 / 0;Listed:1200", so the inactivity watchdog sees the listing moving.
+    static func counter(_ text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard ["Transferred:", "Checks:", "Listed", "Deleted:", "Renamed:", "Server Side"].contains(where: { t.hasPrefix($0) }) else { return nil }
+        var s = String(t.prefix { $0 != "," })
+        if let r = t.range(of: #"(?:^|, )Listed[ :]+(\d+)"#, options: .regularExpression),
+           let n = t[r].range(of: #"\d+"#, options: .regularExpression) {
+            s += ";Listed:\(t[r][n])"
+        }
+        return s
+    }
+
+    private func filesLine(_ text: String) {
+        // "Transferred:   260 / 300, 87%" (files); the bytes line has units and doesn't parse.
+        let rest = text.dropFirst("Transferred:".count).trimmingCharacters(in: .whitespaces)
+        let parts = rest.split(separator: " ")
+        if parts.count >= 3, parts[1] == "/", let n = Int(parts[0]) { onFiles(n) }
     }
 }
 
@@ -461,6 +489,27 @@ extension StatsFilter {
         precondition(bare == Transfer(folder: "k", name: "name", percent: -1, size: "", speed: "", eta: ""), "StatsFilter self-check: bare")
         precondition(StatsFilter.parseTransfer(" * : 5% / 1 B, 1 B/s, 1s", folder: "k") == nil
                      && StatsFilter.parseTransfer("no star: 5% / 1 B, 1 B/s, 1s", folder: "k") == nil, "StatsFilter self-check: bad lines")
+
+        // A listing-only phase: only "Listed N" moves; speed/ETA/elapsed changes alone are not progress.
+        func sigs(_ texts: [String]) -> [String] {
+            final class P: @unchecked Sendable { var v: [String] = [] }
+            let p = P()
+            let f = StatsFilter(into: OutputBuffer(headMax: 1 << 10, tailMax: 1 << 10), onProgress: { p.v.append($0) }, onFiles: { _ in })
+            for t in texts { f.feed(Data(t.utf8)) }
+            f.flush()
+            return p.v
+        }
+        func block(_ listed: Int, _ speed: String, _ elapsed: String) -> String {
+            "2026/11/18 02:23:32 NOTICE: \n" +
+            "Transferred:   \t    0 B / 0 B, -, \(speed), ETA -\n" +
+            "Checks:                 0 / 0, -, Listed \(listed)\n" +
+            "Elapsed time:   \(elapsed)\n\n"
+        }
+        let a = sigs([block(1200, "0 B/s", "1m0.0s"), block(1201, "0 B/s", "1m0.0s")])
+        precondition(a.count == 2 && a[0] != a[1] && a[0].contains("Listed:1200"), "StatsFilter self-check: Listed \(a)")
+        let b = sigs([block(1200, "0 B/s", "1m0.0s"), block(1200, "5 KiB/s", "2m0.0s")])
+        precondition(b.count == 2 && b[0] == b[1], "StatsFilter self-check: speed/elapsed counted as progress \(b)")
+        precondition(StatsFilter.counter("Listed 7") == "Listed 7;Listed:7", "StatsFilter self-check: bare Listed")
     }
 }
 #endif

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,19 +41,28 @@ import (
 // successful fetch after install, sign-in or a server change only records the ids it sees. The
 // seen ids (at most srvNotesMaxSeen, more only when the server itself lists more) are kept in
 // <stateDir>/server-notifications.json; signing out, signing in or changing the server or
-// account forgets them (resetQuotaLocked, with the quota state). Errors back off, doubling up
-// to 30 minutes. A 404 means the service isn't deployed: no more polling this session
+// account forgets them (resetQuotaLocked, with the quota state). Errors back off up to
+// 30 minutes, or two hours for consecutive server or transport failures. A 404 means no more polling this session
 // (until the next sign-in or server change). The macOS app does the same (ServerNotes.swift).
 
 const (
-	srvNotesEvery      = 3 * time.Minute
-	srvNotesMaxBackoff = 30 * time.Minute
-	srvNotesMaxSeen    = 500
-	srvNotesMaxToasts  = 5 // more new ones at once: the rest become one summary
-	srvNotesPath       = "/ocs/v2.php/apps/notifications/api/v1/notifications"
+	srvNotesEvery            = 3 * time.Minute
+	srvNotesMaxBackoff       = 30 * time.Minute
+	srvNotesMaxServerBackoff = 2 * time.Hour
+	srvNotesMaxSeen          = 500
+	srvNotesMaxToasts        = 5 // more new ones at once: the rest become one summary
+	srvNotesPath             = "/ocs/v2.php/apps/notifications/api/v1/notifications"
 )
 
 var errSrvNotesGone = errors.New("the server has no notifications service")
+
+type srvNotesStatusError int
+
+func (e srvNotesStatusError) Error() string { return fmt.Sprintf("the server answered %d", e) }
+
+type srvNotesTransportError string
+
+func (e srvNotesTransportError) Error() string { return string(e) }
 
 // srvNote is one notification from the server.
 type srvNote struct{ ID, Subject, Message string }
@@ -79,13 +89,17 @@ func (f *flexID) UnmarshalJSON(b []byte) error {
 func parseSrvNotes(r io.Reader) ([]srvNote, error) {
 	b, err := io.ReadAll(io.LimitReader(r, 2<<20))
 	if err != nil {
-		return nil, errors.New("the server's answer couldn't be read")
+		return nil, srvNotesTransportError("the server's answer couldn't be read")
 	}
 	if len(strings.TrimSpace(string(b))) == 0 {
 		return nil, nil
 	}
 	var doc struct {
-		OCS struct {
+		OCS *struct {
+			Meta struct {
+				Status     string `json:"status"`
+				StatusCode flexID `json:"statuscode"`
+			} `json:"meta"`
 			Data []struct {
 				ID      flexID `json:"notification_id"`
 				Subject string `json:"subject"`
@@ -93,8 +107,21 @@ func parseSrvNotes(r io.Reader) ([]srvNote, error) {
 			} `json:"data"`
 		} `json:"ocs"`
 	}
-	if err := json.Unmarshal(b, &doc); err != nil {
+	if err := json.Unmarshal(b, &doc); err != nil || doc.OCS == nil {
 		return nil, errors.New("the server's answer wasn't what was expected")
+	}
+	meta := doc.OCS.Meta
+	if meta.StatusCode != "" {
+		code, err := strconv.Atoi(string(meta.StatusCode))
+		if err != nil {
+			return nil, errors.New("the server's notification status wasn't valid")
+		}
+		if code != 100 && (code < 200 || code >= 300) {
+			return nil, srvNotesStatusError(code)
+		}
+	}
+	if meta.Status != "" && !strings.EqualFold(meta.Status, "ok") {
+		return nil, errors.New("the server reported a notification fetch failure")
 	}
 	var out []srvNote
 	seen := map[string]bool{}
@@ -120,7 +147,7 @@ func fetchSrvNotes(ctx context.Context, base, tok string) ([]srvNote, error) {
 	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := accountClient.Do(req)
 	if err != nil {
-		return nil, errors.New("the server didn't answer")
+		return nil, srvNotesTransportError("the server didn't answer")
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
@@ -131,7 +158,7 @@ func fetchSrvNotes(ctx context.Context, base, tok string) ([]srvNote, error) {
 		return nil, errSrvNotesGone
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	return nil, fmt.Errorf("the server answered %d", resp.StatusCode)
+	return nil, srvNotesStatusError(resp.StatusCode)
 }
 
 // srvSeen is what has been seen: Seeded is false until the first successful fetch.
@@ -171,13 +198,13 @@ func planSrvNotes(s srvSeen, got []srvNote) (show []srvNote, next srvSeen) {
 	return show, srvSeen{Seeded: true, IDs: ids}
 }
 
-// srvNotesBackoff is the wait after fails errors in a row: 6 minutes, doubling, up to 30.
-func srvNotesBackoff(fails int) time.Duration {
+// srvNotesBackoff doubles the usual polling interval for each consecutive failure.
+func srvNotesBackoff(fails int, limit time.Duration) time.Duration {
 	d := srvNotesEvery
-	for i := 0; i < fails && d < srvNotesMaxBackoff; i++ {
+	for i := 0; i < fails && d < limit; i++ {
 		d *= 2
 	}
-	return min(d, srvNotesMaxBackoff)
+	return min(d, limit)
 }
 
 // cleanNoteText makes server text safe to show: no control characters, one line of spaces,
@@ -256,7 +283,7 @@ func writeSrvSeen(file string, ids []string) error {
 // running for the old state is dropped when it ends. Called with the quota state's reset.
 func (e *Engine) resetSrvNotesLocked(cfgs ...Config) {
 	e.snGen++
-	e.snAt, e.snFails, e.snOff = time.Time{}, 0, false
+	e.snAt, e.snFails, e.snServerFails, e.snLastError, e.snOff = time.Time{}, 0, 0, "", false
 	e.snSeen, e.snLoaded = srvSeen{}, false
 	for _, c := range cfgs {
 		if c.StateDir == "" {
@@ -286,14 +313,34 @@ func (e *Engine) srvNotesDueLocked() {
 }
 
 // srvNotesFailed schedules the next poll after an error (unless the state was reset meanwhile).
-func (e *Engine) srvNotesFailed(gen uint64) {
+func (e *Engine) srvNotesFailed(gen uint64, err error) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if gen != e.snGen {
+		e.mu.Unlock()
 		return
 	}
 	e.snFails++
-	e.snAt = time.Now().Add(srvNotesBackoff(e.snFails))
+	delay := srvNotesBackoff(e.snFails, srvNotesMaxBackoff)
+	var status srvNotesStatusError
+	var oauth *oauthError
+	var transport srvNotesTransportError
+	var network net.Error
+	if (errors.As(err, &status) && status >= 500 && status < 600) ||
+		(errors.As(err, &oauth) && oauth.Status >= 500 && oauth.Status < 600) ||
+		errors.As(err, &transport) || errors.As(err, &network) {
+		e.snServerFails++
+		delay = max(delay, srvNotesBackoff(e.snServerFails, srvNotesMaxServerBackoff))
+	} else {
+		e.snServerFails = 0
+	}
+	e.snAt = time.Now().Add(delay)
+	msg := err.Error()
+	logError := msg != e.snLastError
+	e.snLastError = msg
+	e.mu.Unlock()
+	if logError && !errors.Is(err, errSignedOut) {
+		appLog("OpenCloud notifications: %s", msg)
+	}
 }
 
 // pollServerNotes fetches the notifications once and shows the new ones.
@@ -313,12 +360,21 @@ func (e *Engine) pollServerNotes(gen uint64) {
 	e.mu.Unlock()
 	base, err := normalizeServerURL(cfg.ServerURL)
 	if err != nil {
-		e.srvNotesFailed(gen)
+		e.srvNotesFailed(gen, err)
 		return
 	}
 	tok, err := accessToken(cfg.ServerURL)
+	if errors.Is(err, errSignedOut) {
+		e.mu.Lock()
+		current := gen == e.snGen
+		e.mu.Unlock()
+		if current {
+			e.markSignedOut()
+		}
+		return
+	}
 	if err != nil {
-		e.srvNotesFailed(gen)
+		e.srvNotesFailed(gen, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -333,8 +389,7 @@ func (e *Engine) pollServerNotes(gen uint64) {
 		return
 	}
 	if err != nil {
-		appLog("OpenCloud notifications: %v", err)
-		e.srvNotesFailed(gen)
+		e.srvNotesFailed(gen, err)
 		return
 	}
 	e.applySrvNotes(gen, cfg, got, time.Now())
@@ -357,11 +412,10 @@ func (e *Engine) applySrvNotes(gen uint64, cfg Config, got []srvNote, now time.T
 	// remembered nothing is shown: it would be shown again at every poll.
 	if err := writeSrvSeen(file, next.IDs); err != nil {
 		e.mu.Unlock()
-		appLog("OpenCloud notifications not shown (the seen ones couldn't be remembered): %v", err)
-		e.srvNotesFailed(gen)
+		e.srvNotesFailed(gen, fmt.Errorf("the seen notifications couldn't be remembered: %w", err))
 		return
 	}
-	e.snSeen, e.snFails, e.snAt = next, 0, now.Add(srvNotesEvery)
+	e.snSeen, e.snFails, e.snServerFails, e.snLastError, e.snAt = next, 0, 0, "", now.Add(srvNotesEvery)
 	on := e.cfg.NotificationsOn() && e.cfgErr == nil
 	e.mu.Unlock()
 	if len(show) == 0 || !on {

@@ -366,9 +366,12 @@ func login(ctx context.Context, rawURL string, announce func(authURL string)) (*
 }
 
 func fetchUsername(ctx context.Context, endpoint, access string) (string, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
+	if err != nil {
+		return "", err
+	}
 	req.Header.Set("Authorization", "Bearer "+access)
-	resp, err := httpClient.Do(req)
+	resp, err := accountClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("couldn't read your account: %w", err)
 	}
@@ -421,15 +424,8 @@ func readAuthState() (authState, error) {
 }
 
 func writeAuthState(st authState) error {
-	if err := os.MkdirAll(appDir(), 0o700); err != nil {
-		return err
-	}
 	b, _ := json.MarshalIndent(st, "", "  ")
-	tmp := authFile() + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, authFile())
+	return writePrivateFile(authFile(), b)
 }
 
 // saveRefreshToken uses the OS credential store. Where there isn't one (a headless Linux server
@@ -442,10 +438,8 @@ func saveRefreshToken(account, token string) error {
 	} else {
 		appLog("credential store unavailable (%v); keeping the refresh token in %s", err, refreshFallback())
 	}
-	if err := os.MkdirAll(appDir(), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(refreshFallback(), []byte(token), 0o600)
+	_ = keyring.Delete(keyringService, account)
+	return writePrivateFile(refreshFallback(), []byte(token))
 }
 
 func loadRefreshToken(account string) (string, bool) {
@@ -466,6 +460,11 @@ func deleteRefreshToken(account string) {
 func storeSignIn(r *loginResult) error {
 	authMu.Lock()
 	defer authMu.Unlock()
+	unlock, err := lockFile(authLockFile())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if old, err := readAuthState(); err == nil && old.account() != r.Disc.Issuer+"|"+r.Username {
 		deleteRefreshToken(old.account()) // switching accounts: forget the old one
 	}
@@ -493,16 +492,24 @@ func haveCredentials(cfg Config) bool {
 
 // logout forgets the sign-in on this computer. (OpenCloud's discovery lists no revocation
 // endpoint, so the refresh token simply stops being used.)
-func logout() {
+func logout() error {
 	authMu.Lock()
 	defer authMu.Unlock()
+	unlock, err := lockFile(authLockFile())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if st, err := readAuthState(); err == nil {
 		deleteRefreshToken(st.account())
 	} else {
 		_ = os.Remove(refreshFallback())
 	}
-	_ = os.Remove(authFile())
+	if err := os.Remove(authFile()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	appLog("signed out")
+	return nil
 }
 
 // MARK: access token for rclone
@@ -565,6 +572,9 @@ func accessToken(serverURL string) (string, error) {
 	// Another process may have refreshed while we waited for the lock.
 	if st, err = readAuthState(); err != nil {
 		return "", err
+	}
+	if st.ServerURL != want {
+		return "", errSignedOut
 	}
 	if fresh(st) {
 		return st.Access, nil
@@ -695,7 +705,9 @@ func cmdLogout() {
 			fail(fmt.Errorf("couldn't check whether files are still uploading; try again or use logout --force"))
 		}
 	}
-	logout()
+	if err := logout(); err != nil {
+		fail(err)
+	}
 	_ = call("POST", "/reload", nil, nil)
 	fmt.Println("Signed out.")
 }

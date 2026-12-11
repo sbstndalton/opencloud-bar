@@ -37,16 +37,14 @@ func mountProblem() string {
 	return "The drive needs WinFsp, which isn't installed. Run the OpenCloud Bar installer again (it installs WinFsp), or get it from winfsp.dev. Kept folders still sync."
 }
 
-// Show the drive in Explorer like a network drive.
-func mountExtraArgs() []string { return []string{"--network-mode"} }
-
 const createNoWindow = 0x08000000
 
 func hideWindow(c *exec.Cmd) {
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 }
 
-// Windows has no SIGINT for other processes; bisync's --recover handles an interrupted run.
+// Hidden Windows children have no console for a graceful interrupt. Bisync
+// uses --recover to resume after the process is terminated.
 func interrupt(c *exec.Cmd) {
 	if c.Process != nil {
 		_ = c.Process.Kill()

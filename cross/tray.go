@@ -109,18 +109,21 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 		} else {
 			resume.SetTitle("Resume Syncing")
 		}
-		if !e.config().Mounting() {
-			openDrive.Hide()
-			toggleDrive.Hide()
-		} else if st.DriveMounted {
-			toggleDrive.SetTitle("Eject Drive")
-			toggleDrive.Enable()
-		} else if st.DriveWanted {
-			toggleDrive.SetTitle("Connecting…")
-			toggleDrive.Disable()
-		} else {
-			toggleDrive.SetTitle("Connect Drive")
-			toggleDrive.Enable()
+		mounting := e.config().Mounting()
+		show(openDrive, mounting)
+		show(toggleDrive, mounting)
+		if mounting {
+			switch {
+			case st.DriveMounted:
+				toggleDrive.SetTitle("Eject Drive")
+				toggleDrive.Enable()
+			case st.DriveWanted:
+				toggleDrive.SetTitle("Connecting…")
+				toggleDrive.Disable()
+			default:
+				toggleDrive.SetTitle("Connect Drive")
+				toggleDrive.Enable()
+			}
 		}
 		kept.SetTitle(fmt.Sprintf("Kept Folders (%d)", len(st.Folders)))
 		order := attentionFirst(st.Folders)
@@ -245,6 +248,7 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 		for {
 			select {
 			case <-ctx.Done():
+				quit()
 				systray.Quit()
 				return
 			case <-openDrive.ClickedCh:

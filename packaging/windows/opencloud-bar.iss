@@ -158,19 +158,40 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var Paths, App: String; P: Integer;
+var Paths, App, Component, Remaining: String;
+    P: Integer;
+    HasComponent, Removed, Last: Boolean;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     App := ExpandConstant('{app}');
     if RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', Paths) then
     begin
-      P := Pos(';' + Uppercase(App), Uppercase(Paths));
-      if P > 0 then
-      begin
-        Delete(Paths, P, Length(App) + 1);
-        RegWriteExpandStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', Paths);
-      end;
+      Remaining := '';
+      HasComponent := False;
+      Removed := False;
+      repeat
+        P := Pos(';', Paths);
+        Last := P = 0;
+        if Last then
+          Component := Paths
+        else
+        begin
+          Component := Copy(Paths, 1, P - 1);
+          Delete(Paths, 1, P);
+        end;
+        if CompareText(Component, App) = 0 then
+          Removed := True
+        else
+        begin
+          if HasComponent then
+            Remaining := Remaining + ';';
+          Remaining := Remaining + Component;
+          HasComponent := True;
+        end;
+      until Last;
+      if Removed then
+        RegWriteExpandStringValue(HKLM, 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment', 'Path', Remaining);
     end;
   end;
 end;

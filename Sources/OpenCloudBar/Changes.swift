@@ -7,7 +7,8 @@ import SwiftUI
 /// stored in activity.json in the sync state folder (the last 500). Same rules as the Go app
 /// (cross/changes.go), which has the tests and the bisync lines this reads:
 /// "- Path1 Queue copy to Path2 - <dest>", "- Path2 Queue delete - <path>" and the like, after
-/// "Synching Path1 "<local>" with Path2 "<remote>"". Path1 is this Mac, Path2 OpenCloud.
+/// "Synching Path1 "<local>" with Path2 "<remote>"". Path1 is this Mac, Path2 OpenCloud. A
+/// queued change counts only once rclone reports it done ("<path>: Copied (…)", "<path>: Deleted").
 /// Renames aren't guessed (that could hide a real deletion). A merge (first sync, Repair,
 /// automatic merge), and a sync that changed more than 200 files, is one summary line.
 struct Change: Codable, Hashable, Identifiable {
@@ -57,7 +58,10 @@ enum Changes {
     nonisolated(unsafe) static let reSynching = re(#"Synching Path1 "(.*)" with Path2 "(.*)"\s*$"#)
     nonisolated(unsafe) static let reCopy = re(#"- Path[12]\s+Queue copy to (Path[12])\s+- (.*?)\s*$"#)
     nonisolated(unsafe) static let reDelete = re(#"- (Path[12])\s+Queue delete\s+- (.*?)\s*$"#)
-    nonisolated(unsafe) static let reCopied = re(#"INFO  : (.+): Copied \("#)
+    nonisolated(unsafe) static let reCopied = re(#"INFO\s+: (.+): Copied \("#)
+    nonisolated(unsafe) static let reDeleted = re(#"INFO\s+: (.+): Deleted(?: \(.*\))?\s*$"#)
+    /// bisync's copy phase: "INFO  : - Path1    Do queued copies to    - Path2".
+    nonisolated(unsafe) static let rePhase = re(#"INFO\s+: - Path[12]\s+Do queued copies to\s+- (Path[12])\s*$"#)
     nonisolated(unsafe) static let reChecks = re(#"Checks:\s+([0-9]+) / ([0-9]+)"#)
     nonisolated(unsafe) static let reConflict = re(#"\.conflict[0-9]+(\.[^/]*)?$"#)
 
@@ -100,12 +104,47 @@ enum Changes {
     }
 }
 
+#if DEBUG
+extension Changes {
+    /// DEBUG builds only (`--self-check` runs it and quits).
+    static func selfCheck() {
+        let f = KeptFolder(path: "Docs", stateName: "Docs")
+        // A name ending in a space: the queue line loses the space, the done line keeps it;
+        // the copy phase still gives the direction. "Deleted (empty)" counts as a deletion.
+        let out = """
+        2026/11/18 02:23:32 INFO  : Synching Path1 "/L/" with Path2 "r:/R/"
+        2026/11/18 02:23:32 INFO  : - Path2    Queue copy to Path1    - r:/R/a.txt\u{20}
+        2026/11/18 02:23:32 INFO  : - Path2    Queue delete    - r:/R/gone.txt
+        2026/11/18 02:23:33 INFO  : - Path2    Do queued copies to    - Path1
+        2026/11/18 02:23:33 INFO  : a.txt : Copied (new)
+        2026/11/18 02:23:33 INFO   : gone.txt: Deleted (empty)
+        2026/11/18 02:23:34 INFO  : Path1: Updating listings
+        2026/11/18 02:23:34 INFO  : stray.txt: Copied (new)
+        """
+        let c = parse(out, kind: "sync", folder: f, now: Date(timeIntervalSince1970: 0))
+        precondition(c.map(\.action) == ["downloaded", "deleted here"] && c.first?.path == "a.txt ",
+                     "Changes self-check: \(c.map { "\($0.action) \($0.path)" })")
+        precondition(AppModel.filtersText(["- a"]) == "\(Backups.filter)\n- a\n", "Changes self-check: filters")
+        precondition(AppModel.filtersText(["- a", " ! ", "+ b"]) == "\(Backups.filter)\n- a\n ! \n\(Backups.filter)\n+ b\n",
+                     "Changes self-check: filters after !")
+    }
+}
+#endif
+
 /// Reads bisync's output line by line and keeps only what Recent Changes records: at most
 /// `Changes.bulk` + 1 events, and counts.
 final class ChangeCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var root1 = "", root2 = ""
     private var events: [(action: String, path: String)] = []
+    /// What bisync queued and hasn't done yet (relative path → action). A change is only
+    /// recorded once rclone says it was done ("Copied (…)" / "Deleted"), so an aborted run's
+    /// queued deletions are never reported as made.
+    private var queued: [String: String] = [:]
+    /// The side bisync is copying to now ("Path1"/"Path2"; "" outside a copy phase), as in
+    /// cross/changes.go: a done line whose name doesn't match its queue line (a name ending in
+    /// spaces, which the queue line loses) still gets its direction from the phase.
+    private var destination = ""
     private var counts: [String: Int] = [:]
     private var copied = 0, compared = -1
     /// Paths written on this Mac (downloads, deletions from OpenCloud), for live sync.
@@ -123,18 +162,45 @@ final class ChangeCollector: @unchecked Sendable {
         if l.contains("\u{1b}") { l = l.replacingOccurrences(of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression) }
         lock.lock(); defer { lock.unlock() }
         if let m = Changes.groups(Changes.reSynching, l) { root1 = m[1]; root2 = m[2]; return }
+        if let m = Changes.groups(Changes.rePhase, l) { destination = m[1]; return }
+        if l.hasSuffix(": Updating listings") { destination = ""; return }
         if let m = Changes.groups(Changes.reChecks, l) { compared = Int(m[2]) ?? compared; return }
-        if let m = Changes.groups(Changes.reCopied, l) { if !Changes.skip(m[1]) { copied += 1 }; return }
+        /// rclone did a queued change: now it counts.
+        func done(_ rel: String, copy: Bool) {
+            let trimmed = rel.replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+            let key = queued[rel] != nil ? rel : trimmed
+            let action: String
+            if let a = queued[key], (a == "uploaded" || a == "downloaded") == copy {
+                queued[key] = nil
+                action = a
+            } else if !destination.isEmpty {
+                action = destination == "Path1" ? (copy ? "downloaded" : "deleted in OpenCloud")
+                                                : (copy ? "uploaded" : "deleted here")
+                if destination == "Path1" {
+                    if wrote.count < LiveSync.wroteCap { wrote.append(rel) } else { wroteOver = true }
+                }
+            } else { return }
+            counts[action, default: 0] += 1
+            if events.count <= Changes.bulk { events.append((action, rel)) }
+        }
+        if let m = Changes.groups(Changes.reCopied, l) {
+            if !Changes.skip(m[1]) { copied += 1; done(m[1], copy: true) }
+            return
+        }
+        if let m = Changes.groups(Changes.reDeleted, l) {
+            if !Changes.skip(m[1]) { done(m[1], copy: false) }
+            return
+        }
         func add(_ side: String, _ p: String, _ action: String) {
             let root = side == "Path2" ? root2 : root1
             guard !root.isEmpty, p.hasPrefix(root) else { return }
             let rel = String(p.dropFirst(root.count))
             guard !Changes.skip(rel) else { return }
-            counts[action, default: 0] += 1
+            queued[rel] = action
+            // Live sync: what the run may write here (queued is enough; more is only safer).
             if action == "downloaded" || action == "deleted in OpenCloud" {
                 if wrote.count < LiveSync.wroteCap { wrote.append(rel) } else { wroteOver = true }
             }
-            if events.count <= Changes.bulk { events.append((action, rel)) }
         }
         if let m = Changes.groups(Changes.reCopy, l) {
             add(m[1], m[2], m[1] == "Path1" ? "downloaded" : "uploaded")

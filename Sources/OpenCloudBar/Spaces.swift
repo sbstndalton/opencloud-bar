@@ -44,7 +44,7 @@ enum SpacesAPI {
         req.timeoutInterval = 20
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DavHistory.session.data(for: req)   // no redirects: the token stays with the server
         guard (resp as? HTTPURLResponse)?.statusCode == 200,
               let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AuthError.message("Couldn't list the spaces (the server answered \((resp as? HTTPURLResponse)?.statusCode ?? 0))")
@@ -75,7 +75,7 @@ enum SpacesAPI {
         req.setValue("application/xml", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = Data(#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:permissions/></d:prop></d:propfind>"#.utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DavHistory.session.data(for: req)   // no redirects: the token stays with the server
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 404 { throw AuthError.message(missing) }
         guard code == 207 else { throw AuthError.message("The server answered \(code).") }

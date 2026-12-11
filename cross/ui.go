@@ -192,7 +192,7 @@ func (u *webUI) loginURL(section string) string {
 
 func validSection(s string) bool {
 	switch s {
-	case "folders", "search", "links", "conflicts", "trash", "activity", "account", "sync", "drive", "general", "logs", "about":
+	case "folders", "search", "links", "transfers", "conflicts", "trash", "activity", "account", "sync", "drive", "general", "logs", "about":
 		return true
 	}
 	return false
@@ -672,8 +672,8 @@ func (e *Engine) uiState() map[string]any {
 			"cacheMaxSize":          cfg.CacheMaxSize,
 			"cacheMaxAge":           cfg.CacheMaxAge,
 			"minServerAvailableMiB": cfg.MinServerAvailableMiB,
-			"transfers":             orDefault(cfg.Transfers, def.Transfers),
-			"checkers":              orDefault(cfg.Checkers, def.Checkers),
+			"transfers":             cfg.syncTransfers(),
+			"checkers":              cfg.syncCheckers(),
 			"useTunnel":             cfg.Tunnel(),
 			"sshHost":               cfg.SSHHost,
 			"serverPort":            cfg.ServerPort,
@@ -713,13 +713,6 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return s
-}
-
-func orDefault(v, d int) int {
-	if v <= 0 {
-		return d
-	}
-	return v
 }
 
 // MARK: actions

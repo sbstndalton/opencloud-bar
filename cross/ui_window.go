@@ -2,11 +2,11 @@ package main
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 )
 
@@ -110,11 +110,16 @@ func openSettings(section string) {
 // cmdSettingsWindow is the hidden `settings-window URL` subcommand: a window for the settings
 // page in this process. It only accepts the local address.
 func cmdSettingsWindow(args []string) {
-	if len(args) != 1 || !strings.HasPrefix(args[0], "http://127.0.0.1:") || !strings.Contains(args[0], "/ui/login?") {
+	if len(args) != 1 || !validSettingsWindowURL(args[0]) {
 		os.Exit(2)
 	}
 	if err := runSettingsWindow(args[0]); err != nil {
 		appLog("settings window failed: %v; using the default browser", err)
 		_ = openURL(args[0])
 	}
+}
+
+func validSettingsWindowURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "http" && u.User == nil && u.Hostname() == "127.0.0.1" && u.Path == "/ui/login"
 }
