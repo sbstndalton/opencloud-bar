@@ -1378,6 +1378,24 @@ func backupArgs(cfg Config, f KeptFolder, stamp string) []string {
 // never runs the same folder twice, so nothing needs a longer one.
 const syncMaxLock = "2m"
 
+// partialSuffix ends the name rclone downloads a file under (name.<8 hex digits>.ocb-part) until
+// it is complete. Our own, so that one left by a run that was cut off can be told from the
+// user's files: it would sync to OpenCloud as a file of its own.
+const partialSuffix = ".ocb-part"
+
+var rePartial = regexp.MustCompile(`\.[0-9a-f]{8}\.ocb-part$`)
+
+// removePartials deletes what cut-off downloads left in dir.
+func removePartials(dir string) (n int) {
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() && rePartial.MatchString(d.Name()) && os.Remove(p) == nil {
+			n++
+		}
+		return nil
+	})
+	return n
+}
+
 // bisync runs one rclone bisync for the folder with the common flags plus extra.
 func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, error) {
 	// INFO: bisync then says what it copies and deletes, for Recent Changes (changes.go), and
@@ -1389,7 +1407,8 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 		"--conflict-resolve", "newer", "--conflict-loser", "num",
 		"--transfers", strconv.Itoa(r.cfg.syncTransfers()), "--checkers", strconv.Itoa(r.cfg.syncCheckers()), "--log-level", "INFO",
 		"--stats", "2s", "--stats-log-level", "NOTICE", // progress for the menu (activity.go)
-		"--stats-file-name-length", "0"} // whole file names in the Transferring: lines
+		"--stats-file-name-length", "0", // whole file names in the Transferring: lines
+		"--partial-suffix", partialSuffix}
 	args = append(args, bwLimitArgs(r.cfg.BwLimitUp, r.cfg.BwLimitDown)...)
 	args = append(args, extra...)
 	changes := newChangeCollector()
@@ -1417,7 +1436,17 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 		a.files = 0
 	}
 	e.mu.Unlock()
+	unfinished := filepath.Join(r.work, "running")
+	if exists(unfinished) { // the last run was ended, or the computer went down
+		if n := removePartials(r.local); n > 0 {
+			e.logLine("%s: removed %d half-downloaded file(s) that a sync left when it was cut off", r.f.Path, n)
+		}
+	}
+	_ = os.WriteFile(unfinished, nil, 0o600)
 	out, err := e.runCommand(r.cfg, syncHardTimeout, syncIdleTimeout, progress, sf, r.cfg.Rclone(), args...)
+	if !errors.Is(err, errStopped) && !errors.Is(err, context.DeadlineExceeded) {
+		_ = os.Remove(unfinished)
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, errStopped) {
 		out += "\ncontext canceled"
 	}

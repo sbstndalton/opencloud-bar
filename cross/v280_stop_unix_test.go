@@ -100,6 +100,23 @@ func TestStoppedSecondSyncGoesOn(t *testing.T) {
 	})
 }
 
+// A download that was cut off leaves nothing behind that syncs as a file.
+func TestCutOffDownloadLeavesNothing(t *testing.T) {
+	eachStop(t, func(t *testing.T) {
+		e, f, local, remote := realRig(t)
+		writeFile(t, filepath.Join(local, "mine.12345678.partial"), "not rclone's", time.Now())
+		e.syncFolder(f, modeNormal)
+		manyFiles(t, remote, 20, 100000)
+		stopDuring(t, e, f, local)
+		if !e.syncFolder(f, modeNormal) {
+			t.Fatalf("%+v", state(e, f))
+		}
+		if a, b := filesIn(local), filesIn(remote); a != 21 || b != 21 {
+			t.Errorf("%d files here, %d in OpenCloud, want 21", a, b)
+		}
+	})
+}
+
 // The excluded files are not deletions, also when the merge after the change was stopped, and
 // when the excludes change once more before it ran again.
 func TestStoppedExcludesMerge(t *testing.T) {
