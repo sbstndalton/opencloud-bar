@@ -7,7 +7,6 @@ struct AccountInfo: Sendable {
     var username: String?
     var quotaTotal: Int64?
     var quotaUsed: Int64?
-    var quotaRemaining: Int64?
     /// "normal", "nearing", "critical" or "exceeded".
     var quotaState: String?
     var webURL: String?
@@ -82,7 +81,6 @@ enum ServerAPI {
             if let q = first["quota"] as? [String: Any] {
                 a.quotaTotal = int64(q["total"])
                 a.quotaUsed = int64(q["used"])
-                a.quotaRemaining = int64(q["remaining"])
                 a.quotaState = q["state"] as? String
             }
         }
@@ -99,15 +97,26 @@ final class ServerInfoStore: ObservableObject {
     @Published private(set) var accountError: String?
     @Published private(set) var factsError: String?
     @Published private(set) var loading = false
-    private var loadedOnce = false
+    /// The server and sign-in the details on hand are from (nil: nothing asked yet).
+    private var loadedFor: String?
+    /// Asked for another sign-in while loading: done again after.
+    private var again: (config: Config, signedIn: Bool)?
 
+    static func identity(_ config: Config, signedIn: Bool) -> String { "\(signedIn)|\(config.serverURL ?? "")" }
+
+    /// Loads once, and again after signing in or out or for another server.
     func loadIfNeeded(_ config: Config, signedIn: Bool) {
-        if !loadedOnce { refresh(config, signedIn: signedIn) }
+        if loadedFor != Self.identity(config, signedIn: signedIn) { refresh(config, signedIn: signedIn) }
     }
 
     func refresh(_ config: Config, signedIn: Bool) {
-        guard !loading else { return }
-        loadedOnce = true
+        let id = Self.identity(config, signedIn: signedIn)
+        guard !loading else {
+            if id != loadedFor { again = (config, signedIn) }
+            return
+        }
+        if let was = loadedFor, was != id { account = nil; accountError = nil; facts = nil; factsError = nil }
+        loadedFor = id
         guard config.isOIDC, let serverURL = try? Auth.normalizeServerURL(config.serverURL ?? "") else { return }
         loading = true
         Task { [weak self] in
@@ -134,6 +143,10 @@ final class ServerInfoStore: ObservableObject {
             self.account = account ?? self.account
             self.accountError = accountErr
             self.loading = false
+            if let next = self.again {
+                self.again = nil
+                self.refresh(next.config, signedIn: next.signedIn)
+            }
         }
     }
 }

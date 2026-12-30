@@ -15,6 +15,8 @@ struct BisyncResult: Equatable {
         /// safety abort: too many deletes, or all files changed on one side
         case bigChange
         case signedOut
+        /// a sync that was cut off still holds the lock: it expires by itself
+        case locked
         /// anything else: retried on the next run
         case failed
     }
@@ -26,16 +28,34 @@ struct BisyncResult: Equatable {
     /// interrupted because it ran too long (not quit or sleep)
     var timeout = false
 
+    /// A line about one file, or progress: at INFO rclone writes one for every file.
+    private static func isFileLine(_ line: Substring) -> Bool {
+        var l = line.utf8[...]
+        // "2026/12/30 18:39:28 INFO  : text"
+        if l.count > 20, l.first.map({ (48...57).contains($0) }) == true { l = l.dropFirst(20) }
+        guard l.starts(with: "INFO".utf8) || l.starts(with: "DEBUG".utf8) else { return false }
+        guard let r = line.range(of: ": ") else { return false }
+        return !line[r.upperBound...].hasPrefix("Signal received: ")
+    }
+
+    /// `out` without the INFO and DEBUG lines, which name files: a file called "why we are out of
+    /// sync, run --resync.txt" must not decide what happens to the folder. Only rclone's word
+    /// that it got a signal is at INFO.
+    static func verdictText(_ out: String) -> String {
+        out.split(separator: "\n", omittingEmptySubsequences: false).filter { !isFileLine($0) }.joined(separator: "\n")
+    }
+
     /// Order matters: after drift, --recover falls back to old listings that disagree the same
     /// way and rclone then says "retryable without --resync", so drift is checked first.
-    static func classify(_ out: String, timedOut: Bool) -> BisyncResult {
+    static func classify(_ output: String, timedOut: Bool) -> BisyncResult {
+        let out = verdictText(output)
         if out.contains(Auth.signedOutText) { return .init(outcome: .signedOut) }
         // rclone's own words on SIGINT/SIGTERM; file names are elsewhere on the line.
         if timedOut || out.contains("Signal received: ") || out.contains("Attempting to gracefully shutdown")
             || out.contains("Bisync interrupted") || out.contains("context canceled") {
             return .init(outcome: .interrupted, timeout: timedOut)
         }
-        if out.contains("out of sync") || out.contains("not equal in listing") {
+        if out.contains("are out of sync, run --resync") || out.contains("not equal in listing. Path1: ") {
             var r = BisyncResult(outcome: .drift)
             for line in out.split(separator: "\n") where line.contains("not equal in listing.") {
                 // The path follows the first " - " after Path2's value (paths may contain " - ").
@@ -47,7 +67,12 @@ struct BisyncResult: Equatable {
             }
             return r
         }
-        if out.contains("Safety abort") || out.contains("too many deletes") || out.contains("all files were changed") {
+        // Everything is gone on one side.
+        for side in ["Path1", "Path2"] where out.contains("Empty current \(side) listing. ") {
+            return .init(outcome: .bigChange, side: side)
+        }
+        if out.contains("Safety abort: ") || out.contains("Failed to bisync: too many deletes")
+            || out.contains("Failed to bisync: all files were changed") {
             var r = BisyncResult(outcome: .bigChange)
             if let range = out.range(of: "Safety abort") {
                 let line = out[range.lowerBound...].prefix { $0 != "\n" }
@@ -57,6 +82,7 @@ struct BisyncResult: Equatable {
         }
         // rclone also says "retryable" here (--resilient), but retrying would fail forever.
         if out.contains("filters file has changed") { return .init(outcome: .filtersChanged) }
+        if out.contains("prior lock file found: ") { return .init(outcome: .locked) }
         if out.contains("retryable without --resync") { return .init(outcome: .failed) }
         if out.contains("Must run --resync") || out.contains("--resync to recover") { return .init(outcome: .needsResync) }
         return .init(outcome: .failed)
@@ -69,7 +95,7 @@ enum AutoMerge {
 
     static func allowed(_ marker: URL, now: Date = Date()) -> Bool {
         guard let text = try? String(contentsOf: marker, encoding: .utf8),
-              let t = ISO8601DateFormatter().date(from: text.trimmingCharacters(in: .whitespacesAndNewlines))
+              let t = ISOTime.date(text.trimmingCharacters(in: .whitespacesAndNewlines))
         else { return true }
         // A time far in the future (clock changed) doesn't block forever.
         return now.timeIntervalSince(t) >= window || t.timeIntervalSince(now) > window
@@ -78,7 +104,7 @@ enum AutoMerge {
     /// Throws when the record can't be written: then there is no automatic merge, or the
     /// once-a-day limit wouldn't hold.
     static func record(_ marker: URL, now: Date = Date()) throws {
-        try ISO8601DateFormatter().string(from: now).write(to: marker, atomically: true, encoding: .utf8)
+        try ISOTime.string(now).write(to: marker, atomically: true, encoding: .utf8)
     }
 
     /// The needs-repair text when the sides stay out of sync; `note` says what to do.
@@ -124,7 +150,6 @@ enum Backups {
          "--backup-dir2", remoteDir(remoteSpec, stateName, stamp)]
     }
 
-    /// Removes this Mac's backups of a folder older than 30 days (by the date in their name).
     /// True when two filters files differ only in the app's own line (new in 1.0): the user's
     /// excludes are the same, so an upgrade merges once by itself instead of asking for Repair.
     static func onlyAppFilterChanged(_ old: String, _ new: String) -> Bool {
@@ -134,6 +159,7 @@ enum Backups {
         return old != new && strip(old) == strip(new)
     }
 
+    /// Removes this Mac's backups of a folder older than 30 days (by the date in their name).
     static func prune(_ stateURL: URL, _ stateName: String, now: Date = Date()) {
         let dir = stateURL.appendingPathComponent("backups/\(stateName)")
         let fm = FileManager.default
@@ -363,11 +389,12 @@ final class StatsFilter: @unchecked Sendable {
     func feed(_ d: Data) {
         lock.lock(); defer { lock.unlock() }
         partial.append(d)
-        while let i = partial.firstIndex(of: UInt8(ascii: "\n")) {
-            let line = partial[partial.startIndex...i]
-            partial = Data(partial[partial.index(after: i)...])
-            handle(Data(line))
+        var from = partial.startIndex
+        while let i = partial[from...].firstIndex(of: UInt8(ascii: "\n")) {
+            handle(Data(partial[from...i]))
+            from = i + 1
         }
+        if from > partial.startIndex { partial = Data(partial[from...]) }
     }
 
     func flush() {
@@ -396,7 +423,9 @@ final class StatsFilter: @unchecked Sendable {
             }
             return
         }
-        if text.range(of: #"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE:\s*$"#, options: .regularExpression) != nil {
+        // The first check spares nearly every line (one per file) the regex.
+        if text.utf8.count < 40, text.contains(" NOTICE:"),
+           text.range(of: #"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d NOTICE:\s*$"#, options: .regularExpression) != nil {
             inStats = true
             sig = ""
             return
@@ -404,6 +433,12 @@ final class StatsFilter: @unchecked Sendable {
         out.append(line)
         log?.write(line)
         onLine?(text)
+    }
+
+    /// Whether an output line shows the sync moving. bisync renews its lock on a timer, also
+    /// while a transfer is stuck.
+    static func isProgress(_ line: String) -> Bool {
+        !line.trimmingCharacters(in: .whitespaces).isEmpty && !line.contains("INFO  : lock file renewed for ")
     }
 
     /// A progress block's count line without its rates: "Transferred: 1.2 GiB / 3 GiB" of
@@ -510,6 +545,31 @@ extension StatsFilter {
         let b = sigs([block(1200, "0 B/s", "1m0.0s"), block(1200, "5 KiB/s", "2m0.0s")])
         precondition(b.count == 2 && b[0] == b[1], "StatsFilter self-check: speed/elapsed counted as progress \(b)")
         precondition(StatsFilter.counter("Listed 7") == "Listed 7;Listed:7", "StatsFilter self-check: bare Listed")
+    }
+}
+#endif
+
+#if DEBUG
+extension BisyncResult {
+    /// Cases of the Go app's tests (TestClassifyBisync, TestFileNamesDontDecideTheOutcome).
+    /// DEBUG builds only (`--self-check` runs it and quits).
+    static func selfCheck() {
+        func outcome(_ out: String) -> Outcome { classify(out, timedOut: false).outcome }
+        let end = "\nERROR : x.bin: Failed to copy: 502 Bad Gateway\nERROR : Bisync aborted. Error is retryable without --resync due to --resilient mode.\nNOTICE: Failed to bisync: 502 Bad Gateway"
+        for name in ["why paths are out of sync, run --resync.txt", "Safety abort: notes.md", "filters file has changed.txt",
+                     "Bisync interrupted.txt", "context canceled.log", "Must run --resync.md", "Attempting to gracefully shutdown.txt"] {
+            precondition(outcome("2026/12/30 10:00:00 INFO  : \(name): Copied (new)\n2026/12/30 10:00:00 INFO  : - Path1    File is new               - \(name)" + end) == .failed,
+                         "BisyncResult self-check: a file name decided: \(name)")
+        }
+        precondition(outcome("2026/12/30 10:00:00 INFO  : Signal received: interrupt\nNOTICE: Failed to bisync: x") == .interrupted, "BisyncResult self-check: signal")
+        let gone = classify("2026/12/30 10:00:00 ERROR : Empty current Path1 listing. Cannot sync to an empty directory: /x.lst" + end, timedOut: false)
+        precondition(gone.outcome == .bigChange && gone.side == "Path1", "BisyncResult self-check: emptied side")
+        precondition(outcome("ERROR : Bisync critical error: prior lock file found: /x.lck" + end) == .locked, "BisyncResult self-check: lock")
+        precondition(outcome("ERROR : Bisync critical error: filters file has changed (must run --resync): /x" + end) == .filtersChanged, "BisyncResult self-check: filters")
+        let drift = classify("ERROR : -  Modtime not equal in listing. Path1: 2026-11-15 10:18:32 +0000 UTC, Path2: 2026-11-15 10:27:49 +0000 UTC - AI thing - copy/notes.md", timedOut: false)
+        precondition(drift.outcome == .drift && drift.path == "AI thing - copy/notes.md", "BisyncResult self-check: drift \(drift)")
+        precondition(!StatsFilter.isProgress("2026/12/30 10:00:00 INFO  : lock file renewed for 2m0s. New expiration: x") && !StatsFilter.isProgress(" ")
+                     && StatsFilter.isProgress("2026/12/30 10:00:00 INFO  : a.txt: Copied (new)"), "BisyncResult self-check: progress")
     }
 }
 #endif

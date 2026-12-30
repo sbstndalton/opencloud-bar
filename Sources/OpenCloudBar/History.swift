@@ -200,14 +200,16 @@ enum DavHistory {
     }
 
     static func httpDate(_ s: String) -> Date? {
+        for f in httpDates { if let d = f.date(from: s) { return d } }
+        return nil
+    }
+    /// Made once: a trash listing has a date per item.
+    private static let httpDates = ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss Z"].map { fmt in
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
-        for fmt in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss Z"] {
-            f.dateFormat = fmt
-            if let d = f.date(from: s) { return d }
-        }
-        return nil
+        f.dateFormat = fmt
+        return f
     }
 
     // MARK: - Versions
@@ -619,7 +621,8 @@ extension AppModel {
                 return
             }
             guard !versions.isEmpty else { alert("No earlier versions", "OpenCloud has no earlier versions of “\(name)”."); return }
-            guard let v = DavHistory.askVersion(name, versions, paused: config.paused) else { return }
+            let (list, isPaused) = (versions, config.paused)
+            guard let v = await dialog({ DavHistory.askVersion(name, list, paused: isPaused) }) else { return }
             // Restore it.
             do {
                 guard !folderBusy(f), !exclusiveRunning else { throw AuthError.message("“\(f.displayName)” is syncing. Try again when it finishes.") }

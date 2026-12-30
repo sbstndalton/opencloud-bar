@@ -70,6 +70,9 @@ enum Changes {
         return (0..<m.numberOfRanges).map { i in Range(m.range(at: i), in: s).map { String(s[$0]) } ?? "" }
     }
 
+    /// The merge of a folder that was empty on both sides until now.
+    static let kindEmptyBefore = "merge (it was empty)"
+
     static func skip(_ p: String) -> Bool {
         p.isEmpty || p == Backups.folderName || p.hasPrefix(Backups.folderName + "/") || groups(reConflict, p) != nil
     }
@@ -124,6 +127,9 @@ extension Changes {
         let c = parse(out, kind: "sync", folder: f, now: Date(timeIntervalSince1970: 0))
         precondition(c.map(\.action) == ["downloaded", "deleted here"] && c.first?.path == "a.txt ",
                      "Changes self-check: \(c.map { "\($0.action) \($0.path)" })")
+        precondition(parse("2026/11/18 02:23:34 INFO  : x: Checked", kind: kindEmptyBefore, folder: f).isEmpty
+                     && parse("2026/11/18 02:23:34 INFO  : x.txt: Copied (new)", kind: kindEmptyBefore, folder: f).first?.text?.hasPrefix("First sync of Docs") == true,
+                     "Changes self-check: a folder that was empty")
         precondition(AppModel.filtersText(["- a"]) == "\(Backups.filter)\n- a\n", "Changes self-check: filters")
         precondition(AppModel.filtersText(["- a", " ! ", "+ b"]) == "\(Backups.filter)\n- a\n ! \n\(Backups.filter)\n+ b\n",
                      "Changes self-check: filters after !")
@@ -212,7 +218,8 @@ final class ChangeCollector: @unchecked Sendable {
     func result(kind: String, folder f: KeptFolder, now: Date) -> [Change] {
         lock.lock(); defer { lock.unlock() }
         if kind != "sync" {
-            let what = kind.contains("repair") ? "Repair" : kind.contains("first sync") ? "First sync"
+            if kind == Changes.kindEmptyBefore, copied == 0 { return [] }   // still empty: nothing to tell, every interval
+            let what = kind.contains("repair") ? "Repair" : kind.contains("first sync") || kind == Changes.kindEmptyBefore ? "First sync"
                 : kind.contains("excludes") ? "Sync after the excludes changed" : "Merge"
             let text = compared >= 0 ? "\(what) of \(f.displayName): \(compared) files compared, \(copied) updated"
                 : "\(what) of \(f.displayName): \(copied) updated"

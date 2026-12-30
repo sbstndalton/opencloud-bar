@@ -59,11 +59,6 @@ enum SharesAPI {
         return String(tag[tag.index(after: open)..<close.lowerBound]).trimmingCharacters(in: .whitespaces)
     }
 
-    static func createLink(_ dav: URL, serverURL: String, token: String, _ o: Options, now: Date = Date()) async throws -> String {
-        let id = try await fileID(dav, token: token)
-        return try await createLink(id: id, serverURL: serverURL, token: token, o, now: now)
-    }
-
     /// Makes the view link for a file id the server gave.
     static func createLink(id: String, serverURL: String, token: String, _ o: Options, now: Date = Date()) async throws -> String {
         guard let bang = id.lastIndex(of: "!"), bang > id.startIndex, !id.contains(where: { "/?#".contains($0) }) else {
@@ -72,9 +67,7 @@ enum SharesAPI {
         let drive = String(id[..<bang])
         var body: [String: Any] = ["type": "view"]
         if o.days > 0 {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime]
-            body["expirationDateTime"] = f.string(from: now.addingTimeInterval(TimeInterval(o.days) * 86400))
+            body["expirationDateTime"] = ISOTime.string(now.addingTimeInterval(TimeInterval(o.days) * 86400))
         }
         if !o.password.isEmpty { body["password"] = o.password }
         let seg = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))

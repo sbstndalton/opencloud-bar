@@ -137,7 +137,10 @@ struct SettingsView: View {
         }
         .toolbar(removing: .sidebarToggle)
         .frame(minWidth: 760, minHeight: 520)
-        .task { store.loadIfNeeded(model.config, signedIn: !model.needsSignIn) }
+        // Again when the user signs in or out, or changes the server, while the window is open.
+        .task(id: ServerInfoStore.identity(model.config, signedIn: !model.needsSignIn)) {
+            store.loadIfNeeded(model.config, signedIn: !model.needsSignIn)
+        }
     }
 
     private func configErrorBanner(_ e: String) -> some View {
@@ -277,7 +280,7 @@ struct AccountPage: View {
                 Text(quotaLabel(a.quotaState)).foregroundStyle(quotaColor(a.quotaState))
             }
         } else {
-            Text("\(byteString(used)) used (no storage limit)")
+            Text("\(byteString(used)) used (no limit)")
         }
     }
 
@@ -389,7 +392,7 @@ struct SyncPage: View {
                 }
             }
             if model.config.isOIDC {
-                Section("Names the server doesn't accept") {
+                Section("File names the server doesn't accept") {
                     if let f = store.facts {
                         Text(f.blockedNames.isEmpty ? "None" : f.blockedNames.joined(separator: ", "))
                             .textSelection(.enabled)
@@ -446,7 +449,7 @@ struct DrivePage: View {
         ("5G", "5 GB"), ("10G", "10 GB"), ("20G", "20 GB"), ("50G", "50 GB"), ("100G", "100 GB"),
     ]
     private static let ages: [(value: String, label: String)] = [
-        ("24h", "1 day"), ("72h", "3 days"), ("7d", "7 days"),
+        ("24h", "1 day"), ("72h", "3 days"), ("168h", "7 days"),
     ]
 
     private var dirty: Bool { mountPoint != model.config.mountPoint }
@@ -490,7 +493,8 @@ struct DrivePage: View {
                              customLabel: { "\($0) (custom)" }) { v in
                     Task { cacheError = await model.updateConfig { $0.cacheMaxSize = v } }
                 }
-                ChoicePicker(title: "Keep unused files for", choices: Self.ages, current: model.config.cacheMaxAge,
+                ChoicePicker(title: "Keep unused files for", choices: Self.ages,
+                             current: model.config.cacheMaxAge == "7d" ? "168h" : model.config.cacheMaxAge,   // "7d": saved before 2.8
                              customLabel: { "\($0) (custom)" }) { v in
                     Task { cacheError = await model.updateConfig { $0.cacheMaxAge = v } }
                 }
@@ -735,8 +739,8 @@ struct GeneralPage: View {
         guard let sp = Int(serverPort.trimmingCharacters(in: .whitespaces)), (1...65535).contains(sp) else {
             advancedError = "The server port must be a number from 1 to 65535."; return
         }
-        guard let lp = Int(localPort.trimmingCharacters(in: .whitespaces)), (1...65435).contains(lp) else {
-            advancedError = "The local tunnel port must be a number from 1 to 65435 (the drive's control port is 100 higher)."; return
+        guard let lp = Int(localPort.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(lp) else {
+            advancedError = "The local tunnel port must be a number from 1024 to 65535."; return
         }
         if !path.isEmpty, !FileManager.default.isExecutableFile(atPath: (path as NSString).expandingTildeInPath) {
             advancedError = "There is no program at that rclone path."; return

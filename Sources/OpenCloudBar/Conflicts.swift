@@ -19,6 +19,7 @@ enum Conflicts {
 
     /// The winner's name for a conflict copy's file name, or nil if it isn't one.
     static func originalName(_ base: String) -> String? {
+        guard base.contains(".conflict") else { return nil }   // nearly every file: no need to match it
         guard let r = base.range(of: #"^(.+)\.conflict[1-9][0-9]*$"#, options: .regularExpression), r == base.startIndex..<base.endIndex,
               let dot = base.range(of: ".conflict", options: .backwards) else { return nil }
         let name = String(base[..<dot.lowerBound])
@@ -39,6 +40,7 @@ enum Conflicts {
     static func scan(_ dir: URL, filters: [String]) -> [ConflictItem] {
         let skip = skippedDirs(filters)
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
+        let keySet = Set(keys)
         guard let e = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: keys, options: [],
                                                      errorHandler: { _, _ in true }) else { return [] }
         let root = dir.standardizedFileURL.path + "/"
@@ -47,7 +49,7 @@ enum Conflicts {
         for case let u as URL in e {
             seen += 1
             if seen > maxWalked { break }
-            let v = try? u.resourceValues(forKeys: Set(keys))
+            let v = try? u.resourceValues(forKeys: keySet)
             if v?.isDirectory == true {
                 if skip.contains(u.lastPathComponent) { e.skipDescendants() }
                 continue
@@ -86,8 +88,10 @@ enum Conflicts {
         return (loser, loser.deletingLastPathComponent().appendingPathComponent(orig))
     }
 
-    /// Keep This Version: the current file goes to the local backups (like a merge's), then the
-    /// conflict copy takes its name. The next sync sends it to OpenCloud.
+    /// Keep This Version: the current file is copied to the local backups (like a merge's), then
+    /// the conflict copy replaces it in one step. The next sync sends it to OpenCloud. Moving the
+    /// current file away first would leave no file under its name if the second move failed, and
+    /// the next sync would delete it in OpenCloud.
     static func keep(_ item: ConflictItem, local: URL, backupDir: URL) throws {
         guard let (loser, winner) = target(local, item) else { throw AuthError.message("That isn't a conflict copy in this folder.") }
         let fm = FileManager.default
@@ -95,9 +99,13 @@ enum Conflicts {
         if fm.fileExists(atPath: winner.path) {
             let dest = freeURL(backupDir.appendingPathComponent(item.original))
             try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try fm.moveItem(at: winner, to: dest)
+            do { try fm.copyItem(at: winner, to: dest) } catch {
+                throw AuthError.message("Couldn't copy the current version to the backups: \(error.localizedDescription)")
+            }
         }
-        try fm.moveItem(at: loser, to: winner)
+        guard rename(loser.path, winner.path) == 0 else {
+            throw AuthError.message("Couldn't replace the current version (\(String(cString: strerror(errno)))); nothing was changed.")
+        }
     }
 }
 

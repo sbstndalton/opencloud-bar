@@ -46,6 +46,8 @@ enum Launcher {
         ServerNotes.selfCheck()
         Pending.selfCheck()
         Changes.selfCheck()
+        BisyncResult.selfCheck()
+        Config.selfCheck()
         if CommandLine.arguments.contains("--self-check") { print("self-check ok"); exit(0) }
         #endif
         guard SingleInstance.claim() else {
