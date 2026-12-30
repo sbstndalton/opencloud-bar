@@ -27,10 +27,9 @@ func trashEnv(t *testing.T, data string) {
 // Trash spec: Path= is percent-encoded.
 func TestTrashInfoIsPercentEncoded(t *testing.T) {
 	d := t.TempDir()
-	trashEnv(t, filepath.Join(d, "data"))
 	src := filepath.Join(d, "50%20off äé")
 	_ = os.MkdirAll(src, 0o700)
-	if err := moveToTrash(src); err != nil {
+	if err := trashInto(filepath.Join(d, "data/Trash"), src, src); err != nil { // moveToTrash uses it on Linux only
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(d, "data/Trash/info/50%20off äé.trashinfo"))
