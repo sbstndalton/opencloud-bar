@@ -572,12 +572,11 @@ func TestSearchLocalButtonMatchesItemLocal(t *testing.T) {
 			}
 		}
 	}
-	// The ':' ones are refused by itemLocal, the plain ones are not.
-	if _, err := e.itemLocal(e.cfg.Kept[0].Key(), "a:b.txt"); err == nil {
-		t.Error("itemLocal accepted a ':' name")
-	}
-	if res.Results[0].Kept == "" || res.Results[1].Kept != "" || res.Results[2].Kept != "" || res.Results[3].Kept == "" {
-		t.Errorf("buttons: %q %q %q %q", res.Results[0].Kept, res.Results[1].Kept, res.Results[2].Kept, res.Results[3].Kept)
+	// A ":" is part of a name wherever the file system allows it (Windows was skipped above).
+	for i, r := range res.Results {
+		if r.Kept == "" {
+			t.Errorf("no button for %q", names[i])
+		}
 	}
 }
 

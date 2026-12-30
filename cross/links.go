@@ -546,7 +546,10 @@ func (e *Engine) ItemWebURL(key, rel string) (string, error) {
 		// No token to ask the server which item it is: open the web interface as before.
 		return normalizeServerURL(cfg.ServerURL)
 	}
-	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	rel, err := cleanRel(rel)
+	if err != nil {
+		return "", err
+	}
 	tok, err := accessToken(cfg.ServerURL)
 	if err != nil {
 		return "", fmt.Errorf("signed out: %w", err)

@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -162,6 +163,13 @@ func parseVersions(r io.Reader) ([]FileVersion, error) {
 }
 
 // davDo sends one WebDAV request with the bearer token (no redirects followed).
+// davClient sends WebDAV requests: no redirects, like accountClient, but the request's context
+// sets how long it may take (a restore copies the file on the server).
+var davClient = &http.Client{CheckRedirect: accountClient.CheckRedirect}
+
+// restoreTimeout is how long a restore may take the server.
+const restoreTimeout = 3 * time.Minute
+
 func davDo(ctx context.Context, method, u, tok string, hdr map[string]string, body string) (*http.Response, error) {
 	var rd io.Reader
 	if body != "" {
@@ -178,11 +186,22 @@ func davDo(ctx context.Context, method, u, tok string, hdr map[string]string, bo
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := accountClient.Do(req)
+	resp, err := davClient.Do(req)
 	if err != nil {
-		return nil, errors.New("the server didn't answer")
+		return nil, errNoAnswer
 	}
 	return resp, nil
+}
+
+var errNoAnswer = errors.New("the server didn't answer")
+
+// mayStillFinish turns a restore's missing answer into what the user should know: a big file
+// can take the server longer than we wait.
+func mayStillFinish(err error) error {
+	if errors.Is(err, errNoAnswer) {
+		return fmt.Errorf("OpenCloud hasn't answered yet; it may still finish restoring it: %w", err)
+	}
+	return err
 }
 
 const versionsPropfind = `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/><d:getcontentlength/><d:getetag/></d:prop></d:propfind>`
@@ -230,18 +249,37 @@ func restoreVersion(ctx context.Context, metaURL, key, fileDavURL, tok string) e
 	return fmt.Errorf("OpenCloud didn't restore it (it answered %d)", resp.StatusCode)
 }
 
-// cleanItemRel checks a file's path in a kept folder ("a/b.txt"): no "", ".", "..", "\",
-// control characters, conflict copies or the backups folder.
+var errNotInFolder = errors.New("not a path in the folder")
+
+// cleanRel checks a path in a kept folder ("a/b.txt"; "" is the folder itself): no ".", ".." or
+// control characters. On Windows "\" separates too, and ":" (a drive or a stream) is refused;
+// elsewhere both can be part of a name.
+func cleanRel(rel string) (string, error) {
+	if runtime.GOOS == "windows" {
+		rel = strings.ReplaceAll(rel, "\\", "/")
+	}
+	if rel = strings.Trim(rel, "/"); rel == "" {
+		return "", nil
+	}
+	for _, p := range strings.Split(rel, "/") {
+		if p == "" || p == "." || p == ".." || hasControl(p) || (runtime.GOOS == "windows" && strings.Contains(p, ":")) {
+			return "", errNotInFolder
+		}
+	}
+	return rel, nil
+}
+
+// cleanItemRel is cleanRel for a file with a history: also no conflict copies or backups.
 func cleanItemRel(rel string) (string, error) {
-	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	rel, err := cleanRel(rel)
+	if err != nil {
+		return "", err
+	}
 	if rel == "" {
 		return "", errors.New("choose a file in the folder")
 	}
-	for _, p := range strings.Split(rel, "/") {
-		// ":" only on Windows, where it means a drive or a stream.
-		if p == "" || p == "." || p == ".." || hasControl(p) || (runtime.GOOS == "windows" && strings.Contains(p, ":")) || isBackupFolder(p) {
-			return "", errors.New("not a path in the folder")
-		}
+	if slices.ContainsFunc(strings.Split(rel, "/"), isBackupFolder) {
+		return "", errNotInFolder
 	}
 	if skipChange(rel) {
 		return "", errors.New("that file has no history here")
@@ -455,8 +493,12 @@ func (e *Engine) RestoreVersion(key, rel, vkey string) error {
 	if e.folderSyncing(t.f.Key()) {
 		return fmt.Errorf("“%s” started syncing; try again when it finishes", t.f.DisplayName())
 	}
-	ctx, cancel = context.WithTimeout(context.Background(), 60*time.Second) // after the backup
+	ctx, cancel = context.WithTimeout(context.Background(), restoreTimeout) // after the backup
 	defer cancel()
+	// The token again: copying a big file can take longer than the first one was valid.
+	if t.tok, err = accessToken(t.cfg.ServerURL); err != nil {
+		return fmt.Errorf("signed out: %w", err)
+	}
 	// And the file again, right before the COPY: changed meanwhile here or by another client?
 	now, err := davFileInfo(ctx, t.davURL, t.tok)
 	if err != nil {
@@ -466,7 +508,10 @@ func (e *Engine) RestoreVersion(key, rel, vkey string) error {
 		return errors.New(unsyncedText)
 	}
 	if err := restoreVersion(ctx, t.metaURL, vkey, t.davURL, t.tok); err != nil {
-		return err
+		if errors.Is(err, errNoAnswer) {
+			e.syncSoon(t.f)
+		}
+		return mayStillFinish(err)
 	}
 	e.logLine("restored an earlier version of %s/%s", t.f.DisplayName(), t.rel)
 	e.syncSoon(t.f)

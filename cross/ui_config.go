@@ -85,8 +85,8 @@ func checkFilters(name string, in []string) ([]string, error) {
 		if err := cleanText(name, l, 300); err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(l, "- ") && !strings.HasPrefix(l, "+ ") {
-			return nil, fmt.Errorf("%s: %q must start with \"- \" (exclude) or \"+ \" (include)", name, l)
+		if !strings.HasPrefix(l, "- ") && !strings.HasPrefix(l, "+ ") && !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, ";") && l != "!" {
+			return nil, fmt.Errorf("%s: %q must start with \"- \" (exclude) or \"+ \" (include), or # for a note", name, l)
 		}
 		out = append(out, l)
 	}

@@ -129,7 +129,7 @@ func folderNoteText(kind string, fs []FolderStatus) note {
 	switch kind {
 	case "missing":
 		return note{plural(names, "“%s” is missing or empty in OpenCloud", "%d folders are missing or empty in OpenCloud"),
-			"Syncing them stopped, so nothing is deleted on this computer. Check the folder in OpenCloud. " + ifMany(one, list), "folders"}
+			"Syncing stopped, so nothing is deleted on this computer. Check the folder in OpenCloud. " + ifMany(one, list), "folders"}
 	case "repair":
 		return note{plural(names, "“%s” needs repair", "%d folders need repair"),
 			detail("Open Settings ▸ Folders and choose Repair. " + list), "folders"}

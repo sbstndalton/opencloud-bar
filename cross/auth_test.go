@@ -567,8 +567,8 @@ func TestRefreshTokenFileFallback(t *testing.T) {
 	if err := saveRefreshToken("issuer|u", "tok-1"); err != nil {
 		t.Fatal(err)
 	}
-	if tok, ok := loadRefreshToken("issuer|u"); !ok || tok != "tok-1" {
-		t.Fatalf("%q %v", tok, ok)
+	if tok, err := loadRefreshToken("issuer|u"); err != nil || tok != "tok-1" {
+		t.Fatalf("%q %v", tok, err)
 	}
 	if runtime.GOOS != "windows" {
 		if fi, err := os.Stat(refreshFallback()); err != nil || fi.Mode().Perm() != 0o600 {
@@ -576,7 +576,7 @@ func TestRefreshTokenFileFallback(t *testing.T) {
 		}
 	}
 	deleteRefreshToken("issuer|u")
-	if _, ok := loadRefreshToken("issuer|u"); ok {
+	if _, err := loadRefreshToken("issuer|u"); err == nil {
 		t.Fatal("still there after delete")
 	}
 }

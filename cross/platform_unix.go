@@ -224,7 +224,7 @@ func dialogConfirm(title, text, button string) bool {
 	if _, err := exec.LookPath("zenity"); err != nil {
 		return false
 	}
-	return exec.Command("zenity", "--question", "--title", title, "--text", text, "--ok-label", button, "--cancel-label", "Cancel", "--width", "420").Run() == nil
+	return exec.Command("zenity", "--question", "--no-markup", "--title", title, "--text", text, "--ok-label", button, "--cancel-label", "Cancel", "--width", "420").Run() == nil
 }
 
 func dialogAlert(title, text string) {
@@ -233,7 +233,7 @@ func dialogAlert(title, text string) {
 		return
 	}
 	if _, err := exec.LookPath("zenity"); err == nil {
-		_ = exec.Command("zenity", "--info", "--title", title, "--text", text, "--width", "420").Run()
+		_ = exec.Command("zenity", "--info", "--no-markup", "--title", title, "--text", text, "--width", "420").Run()
 		return
 	}
 	// No zenity: a notification at least, and the log, so the message isn't lost.

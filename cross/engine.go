@@ -259,13 +259,20 @@ func (e *Engine) noteAuthResultLocked(err error, now time.Time) bool {
 // errUploadsUnknown: Quit and Sign Out ask first when the upload count can't be read (fail closed).
 var errUploadsUnknown = errors.New("couldn't check whether files written to the drive have finished uploading")
 
+var errUploading = errors.New("file(s) written to the drive haven't finished uploading")
+
+// askUploads: err is one the user can go on from anyway (quit or sign out while files upload).
+func askUploads(err error) bool {
+	return errors.Is(err, errUploading) || errors.Is(err, errUploadsUnknown)
+}
+
 // uploadsBlock returns an error when files may still be uploading: a count, or "unknown".
 func (e *Engine) uploadsBlock() error {
 	switch n := e.PendingUploads(); {
 	case n < 0:
 		return errUploadsUnknown
 	case n > 0:
-		return fmt.Errorf("%d file(s) written to the drive haven't finished uploading", n)
+		return fmt.Errorf("%d %w", n, errUploading)
 	}
 	return nil
 }
@@ -2022,8 +2029,12 @@ func (e *Engine) UnsyncedCount(path string) int {
 	}
 	cfg := e.config()
 	local := cfg.Local(f)
-	all, err1 := e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", local)
+	var all string
+	var err1 error
+	var wg sync.WaitGroup
+	wg.Go(func() { all, err1 = e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", local) })
 	synced, err2 := e.run(5*time.Minute, nil, cfg.Rclone(), "lsf", "-R", "--files-only", "--filter-from", cfg.filtersPath(f), local)
+	wg.Wait()
 	if err1 != nil || err2 != nil {
 		return -1
 	}

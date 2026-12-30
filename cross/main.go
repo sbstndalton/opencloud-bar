@@ -8,6 +8,7 @@
 //	opencloud-bar [run [--no-tray]]   start (tray icon if a desktop is available)
 //	opencloud-bar status              show what's going on
 //	opencloud-bar sync                sync kept folders now
+//	opencloud-bar stop                stop the running sync; the next one carries on from there
 //	opencloud-bar pause | resume      stop or restart syncing kept folders (the drive keeps working)
 //	opencloud-bar check-updates       look for a newer release
 //	opencloud-bar version             print the version
@@ -58,7 +59,7 @@ func parsePauseArgs(args []string) (time.Duration, error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `usage: opencloud-bar setup [URL] | logout [--force] | token | run [--no-tray] | status | sync [PATH] | pause [--for 1h] | resume |
+	fmt.Fprintln(os.Stderr, `usage: opencloud-bar setup [URL] | logout [--force] | token | run [--no-tray] | status | sync [PATH] | stop | pause [--for 1h] | resume |
        keep PATH [--local DIR] [--yes] | keep-drive PATH [--yes] [--dialogs] | unkeep PATH | repair PATH [--keep-deleted|--restore-deleted] | allow-delete PATH | connect | eject | settings |
        check-updates | version | reload | quit [--force]`)
 	os.Exit(2)
@@ -139,7 +140,7 @@ func main() {
 			fail(err)
 		}
 		printStatus(st)
-	case "sync", "connect", "eject", "reload":
+	case "sync", "stop", "connect", "eject", "reload":
 		q := url.Values{}
 		if os.Args[1] == "sync" && len(os.Args) > 2 {
 			q.Set("path", os.Args[2]) // one kept folder
@@ -196,11 +197,15 @@ func main() {
 		os.Exit(env.run(os.Args[2:]))
 	case "unkeep":
 		path := needPath()
-		var n struct{ Unsynced int }
-		_ = call("GET", "/unsynced", url.Values{"path": {path}}, &n)
+		n := struct{ Unsynced int }{-1}
+		if status, body, err := callRaw("GET", "/unsynced", url.Values{"path": {path}}, 6*time.Minute); err == nil && status == 200 {
+			_ = json.Unmarshal(body, &n)
+		}
 		fmt.Printf("Stop keeping %q here? Changes are synced first, then the local copy is moved to %s.\n", path, trashName())
 		if n.Unsynced > 0 {
 			fmt.Printf("%d file(s) in it are never synced (build folders, excluded items) and exist only here.\n", n.Unsynced)
+		} else if n.Unsynced < 0 {
+			fmt.Println("Couldn't check whether it holds files that are never synced (build folders, excluded items). Any that do exist only here.")
 		}
 		if !askYes() {
 			return
@@ -487,7 +492,21 @@ func apiHandler(e *Engine, stop func(), tok string, ui *webUI) http.Handler {
 	})
 	mux.HandleFunc("POST /connect", func(w http.ResponseWriter, r *http.Request) { e.Connect(); reply(w, nil) })
 	mux.HandleFunc("POST /eject", func(w http.ResponseWriter, r *http.Request) { reply(w, e.Eject()) })
-	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) { reply(w, e.Reload()) })
+	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
+		if !e.StopSync() {
+			reply(w, errors.New("nothing is syncing"))
+			return
+		}
+		reply(w, nil)
+	})
+	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
+		err := e.Reload()
+		if errors.Is(err, errSyncRunning) { // the new settings (or sign-in) wait for it
+			e.reloadWhenIdle()
+			err = nil
+		}
+		reply(w, err)
+	})
 	mux.HandleFunc("POST /keep", func(w http.ResponseWriter, r *http.Request) {
 		// Without confirm=1 a folder that is big (or bigger than the free space) isn't kept: the
 		// answer is 409 with {"needsConfirm": true, "size": …, "free": …, "message": …}

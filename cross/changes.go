@@ -356,15 +356,9 @@ func (e *Engine) itemLocal(key, rel string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%q isn't a kept folder", key)
 	}
-	p := e.config().Local(f)
-	for _, part := range strings.Split(rel, "/") {
-		if part == "" {
-			continue
-		}
-		if part == "." || part == ".." || hasControl(part) || strings.ContainsAny(part, `\:`) {
-			return "", fmt.Errorf("not a path in the folder")
-		}
-		p = filepath.Join(p, part)
+	rel, err := cleanRel(rel)
+	if err != nil {
+		return "", err
 	}
-	return p, nil
+	return filepath.Join(e.config().Local(f), filepath.FromSlash(rel)), nil
 }

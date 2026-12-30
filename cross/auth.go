@@ -64,6 +64,7 @@ type authState struct {
 	TokenEndpoint string    `json:"tokenEndpoint"` // from discovery at sign-in
 	Access        string    `json:"accessToken,omitempty"`
 	Expiry        time.Time `json:"expiry,omitempty"`
+	Rejected      bool      `json:"rejected,omitempty"` // the server refused the refresh token: sign in again
 }
 
 func (s authState) account() string { return s.Issuer + "|" + s.Username }
@@ -253,7 +254,7 @@ func postToken(ctx context.Context, endpoint string, form url.Values) (tokenResp
 	req, _ := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := accountClient.Do(req) // no redirects: a 307 or 308 would send the refresh token along
 	if err != nil {
 		return tr, err
 	}
@@ -394,6 +395,9 @@ func signIn(ctx context.Context, rawURL string, announce func(string)) (username
 	if err != nil {
 		return "", err
 	}
+	if ctx.Err() != nil { // given up, or replaced by a newer attempt, just now
+		return "", ctx.Err()
+	}
 	if err := storeSignIn(res); err != nil {
 		return "", err
 	}
@@ -442,14 +446,21 @@ func saveRefreshToken(account, token string) error {
 	return writePrivateFile(refreshFallback(), []byte(token))
 }
 
-func loadRefreshToken(account string) (string, bool) {
-	if t, err := keyring.Get(keyringService, account); err == nil && t != "" {
-		return t, true
-	}
+// loadRefreshToken gives errSignedOut when there is no token, and another error when the
+// credential store didn't answer (locked, or not started yet): that isn't a sign-out. The file
+// comes first: it is only there when the store couldn't take the newest token.
+func loadRefreshToken(account string) (string, error) {
 	if b, err := os.ReadFile(refreshFallback()); err == nil && len(strings.TrimSpace(string(b))) > 0 {
-		return strings.TrimSpace(string(b)), true
+		return strings.TrimSpace(string(b)), nil
 	}
-	return "", false
+	t, err := keyring.Get(keyringService, account)
+	if errors.Is(err, keyring.ErrNotFound) || (err == nil && t == "") {
+		return "", errSignedOut
+	}
+	if err != nil {
+		return "", fmt.Errorf("the credential store didn't answer: %w", err)
+	}
+	return t, nil
 }
 
 func deleteRefreshToken(account string) {
@@ -476,18 +487,19 @@ func storeSignIn(r *loginResult) error {
 	return writeAuthState(st)
 }
 
-// haveCredentials says whether a refresh token is stored for this config's server.
+// haveCredentials says whether this computer is signed in to this config's server. A credential
+// store that doesn't answer counts as signed in: accessToken tries it again.
 func haveCredentials(cfg Config) bool {
 	want, err := normalizeServerURL(cfg.ServerURL)
 	if err != nil {
 		return false
 	}
 	st, err := readAuthState()
-	if err != nil || st.ServerURL != want {
+	if err != nil || st.Rejected || st.ServerURL != want {
 		return false
 	}
-	_, ok := loadRefreshToken(st.account())
-	return ok
+	_, err = loadRefreshToken(st.account())
+	return !errors.Is(err, errSignedOut)
 }
 
 // logout forgets the sign-in on this computer. (OpenCloud's discovery lists no revocation
@@ -514,30 +526,31 @@ func logout() error {
 
 // MARK: access token for rclone
 
-// lockFile is a cross-process lock (portable: no flock): a file created exclusively, with
-// stale locks from a crashed holder removed after 90 s (longer than a refresh can take).
+// lockFile is a cross-process lock on a file that stays there. The operating system releases it
+// when its holder closes the file or ends, however it ends, so a lock is never stale and never
+// taken from a holder that is only slow.
 func lockFile(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
 	deadline := time.Now().Add(100 * time.Second)
 	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
+		ok, err := tryLock(f)
+		switch {
+		case ok:
+			return func() { f.Close() }, nil
+		case err != nil:
 			f.Close()
-			return func() { _ = os.Remove(path) }, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
 			return nil, err
-		}
-		if st, serr := os.Stat(path); serr == nil && time.Since(st.ModTime()) > 90*time.Second {
-			_ = os.Remove(path)
-			continue
-		}
-		if time.Now().After(deadline) {
+		case time.Now().After(deadline):
+			f.Close()
 			return nil, errors.New("timed out waiting for another opencloud-bar to refresh the sign-in")
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 
@@ -579,9 +592,12 @@ func accessToken(serverURL string) (string, error) {
 	if fresh(st) {
 		return st.Access, nil
 	}
-	refresh, ok := loadRefreshToken(st.account())
-	if !ok {
+	if st.Rejected {
 		return "", errSignedOut
+	}
+	refresh, err := loadRefreshToken(st.account())
+	if err != nil {
+		return "", err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -595,7 +611,7 @@ func accessToken(serverURL string) (string, error) {
 		if errors.As(err, &oe) && oe.Code == "invalid_grant" {
 			appLog("refresh token rejected (invalid_grant); signed out")
 			deleteRefreshToken(st.account())
-			st.Access, st.Expiry = "", time.Time{}
+			st.Access, st.Expiry, st.Rejected = "", time.Time{}, true
 			_ = writeAuthState(st)
 			return "", errSignedOut
 		}

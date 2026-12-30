@@ -185,20 +185,22 @@ async function act(fn, okMsg) {
 }
 
 // Settings save: build a patch, send it, show the server's validation message if it refuses.
-async function save(patch, then) {
+// onSaved runs once the server has taken it, before the page is drawn again.
+async function save(patch, onSaved) {
+  saving++;
   try {
     const r = await post("config", patch);
+    if (onSaved) onSaved();
     if (r.pending) toast("Saved. It applies when the running sync finishes.");
     else if (r.restartRequired) toast("Saved. Restart OpenCloud Bar for the new port to take effect.");
     else toast("Saved");
   } catch (e) {
     toast(e.message, true);
   }
+  saving--;
   await refreshState();
-  if (then) then();
 }
-const debounced = {};
-function saveSoon(key, patch) { clearTimeout(debounced[key]); debounced[key] = setTimeout(() => save(patch), 700); }
+let saving = 0; // saves on their way: what the controls show is newer than S
 
 function fmtBytes(n) {
   if (n == null) return "";
@@ -262,17 +264,34 @@ function go(id, focus) {
   const h2 = focus && main.querySelector("h2");
   if (h2) { h2.tabIndex = -1; h2.focus(); }
 }
-async function refreshState() {
+// Reads the state and draws what shows it. The poll (every 3 s, on every page) draws only when
+// something changed, so nothing jumps while you read or type.
+let drawnFor = "";
+async function refreshState(poll) {
   try { S = await get("state"); } catch (e) { return; }
-  const sum = document.getElementById("summary");
-  if (sum) sum.textContent = S.status.summary + (S.status.message ? " — " + S.status.message : "");
+  const now = JSON.stringify([S.status, S.folders, S.config, Math.floor(Date.now() / 60000)]); // the minute: "5 min ago"
+  if (poll === true && now === drawnFor) return;
+  drawnFor = now;
+  drawSummary();
   drawNotices();
+  for (const c of document.querySelectorAll("[data-live]")) { // changed elsewhere, or a save that was refused
+    if (saving) break;
+    const v = S.config[c.dataset.live];
+    if (c.type === "checkbox") c.checked = !!v; else c.value = String(v);
+  }
   if (section === "folders") drawFolders();
   if (section === "conflicts") drawConflicts();
   if (section === "drive") drawDriveButtons();
 }
+function drawSummary() {
+  const sum = document.getElementById("summary");
+  if (!sum || !S) return;
+  const t = S.status.summary + (S.status.message ? " — " + S.status.message : "");
+  if (sum.textContent !== t) sum.textContent = t; // screen readers read every change out
+}
 function header(main, title) {
-  main.append(h("h2", { text: title }), h("p", { class: "summary", id: "summary", role: "status", "aria-live": "polite", text: S ? S.status.summary : "" }), h("div", { id: "notices" }));
+  main.append(h("h2", { text: title }), h("p", { class: "summary", id: "summary", role: "status", "aria-live": "polite" }), h("div", { id: "notices" }));
+  drawSummary();
   drawNotices();
 }
 // Paused and update-available notices, at the top of every section.
@@ -314,7 +333,6 @@ function folders(main) {
   header(main, "Folders");
   main.append(h("div", { id: "folders-body" }));
   drawFolders();
-  pollPage(refreshState, 3000);
 }
 function drawFolders() {
   const body = document.getElementById("folders-body");
@@ -323,7 +341,8 @@ function drawFolders() {
   const list = S.folders;
   const bar = h("div", { class: "row" },
     h("button", { class: "btn primary", disabled: !S.config.configured || S.status.signedOut, onclick: keepFolder }, "Keep a Folder…"),
-    h("button", { class: "btn", disabled: busy || !S.config.configured || S.status.signedOut || S.status.paused, onclick: () => act(() => post("sync"), "Sync started") }, "Sync Now"),
+    busy ? h("button", { class: "btn", title: "The next sync carries on from there", onclick: () => act(() => post("stop"), "Stopping the sync") }, "Stop Current Sync")
+      : h("button", { class: "btn", disabled: !S.config.configured || S.status.signedOut || S.status.paused, onclick: () => act(() => post("sync"), "Sync started") }, "Sync Now"),
     h("button", { class: "btn", disabled: !S.config.configured, onclick: () => setPaused(!S.status.paused) }, S.status.paused ? "Resume Syncing" : "Pause Syncing"),
     h("button", { class: "btn", disabled: !S.config.serverURL, onclick: () => act(() => post("open", { kind: "web" })) }, "Open OpenCloud in Browser"));
   const tbl = h("table", { "aria-label": "Kept folders" }, h("thead", {}, h("tr", {}, h("th", { text: "Name" }), h("th", { text: "On this computer" }), h("th", { text: "Status" }), h("th", { text: "Last synced" }))),
@@ -342,15 +361,19 @@ function drawFolders() {
   const f = list.find(x => x.path === selected);
   if (f) parts.push(folderDetail(f));
   parts.push(keepBox(busy));
-  const old = body.querySelector("textarea"); // don't wipe unsaved exclude edits on the 3 s refresh
-  const keepText = old && old.dataset.path === selected ? old.value : null;
-  const taFocus = old && document.activeElement === old;
-  const typed = body.querySelector("#keep-path"), typedVal = typed ? typed.value : "";
+  const old = body.querySelector("textarea"), typed = body.querySelector("#keep-path");
+  const caretIn = document.activeElement === old ? old : document.activeElement === typed ? typed : null;
+  const caret = caretIn && [caretIn.selectionStart, caretIn.selectionEnd, caretIn.scrollTop];
+  const typedVal = typed ? typed.value : "";
   const wasOpen = !!(body.querySelector("details.keep") || {}).open;
   keepFocus(body, () => body.replaceChildren(...parts));
-  const ta = body.querySelector("textarea");
-  if (ta && keepText != null) { ta.value = keepText; if (taFocus) ta.focus(); }
   if (typedVal) body.querySelector("#keep-path").value = typedVal;
+  const now = caret && body.querySelector(caretIn === old ? "textarea" : "#keep-path");
+  if (now && now.dataset.path === caretIn.dataset.path) {
+    now.focus();
+    now.setSelectionRange(caret[0], caret[1]);
+    now.scrollTop = caret[2];
+  }
   if (wasOpen) body.querySelector("details.keep").open = true;
 }
 // Keep by path. A folder that is big, or bigger than the free space here, is answered with
@@ -371,9 +394,14 @@ async function keepPost(path, space) {
 function keepFolder() {
   act(() => post("keep", {}), "Choose the folder in the dialog on your desktop");
 }
+let exclDraft = null; // unsaved excludes: { path, text, base }; base: the saved rules it started from
 function folderDetail(f) {
   const ta = h("textarea", { "data-path": f.path, spellcheck: "false", "aria-label": "Excludes for " + f.name });
-  ta.value = f.extraFilters.join("\n");
+  const saved = f.extraFilters.join("\n");
+  if (exclDraft && (exclDraft.path !== f.path || exclDraft.text === saved)) exclDraft = null;
+  ta.value = exclDraft ? exclDraft.text : saved;
+  ta.addEventListener("input", () => { exclDraft = { path: f.path, text: ta.value, base: exclDraft ? exclDraft.base : saved }; });
+  const changedMeanwhile = exclDraft && exclDraft.base !== saved;
   const acts = [
     h("button", { class: "btn", onclick: () => act(() => post("open", { kind: "folder", path: f.path })) }, "Open Folder"),
     h("button", { class: "btn", disabled: !S.config.serverURL, "aria-label": "Open " + f.name + " in OpenCloud in the browser", onclick: () => act(() => post("open", { kind: "item-web", folder: f.path, path: "" })) }, "Open in Browser"),
@@ -416,11 +444,13 @@ function folderDetail(f) {
     h("div", { class: "row" }, h("label", { text: "Last synced" }), h("span", { text: ago(f.lastSuccess) })),
     h("div", { class: "row" }, acts),
     h("h3", { text: "Excludes for this folder only" }),
-    h("p", { class: "hint", text: "One rule per line, like - *.iso (exclude) or + keep.txt (include). They apply on top of the common excludes in Sync." }),
+    h("p", { class: "hint", text: "One rule per line, like - *.iso (exclude) or + keep.txt (include). They apply on top of the excludes for all folders in Sync." }),
     ta,
+    changedMeanwhile ? h("p", { class: "inline-err", text: "The saved rules changed while you were editing (for example with Choose Subfolders). Saving replaces them with what is written here." }) : null,
     h("div", { class: "row" }, h("button", { class: "btn", onclick: () => {
-      if (confirm(filtersChangeText(f.name))) save({ keptFilters: { [f.path]: ta.value.split("\n") } });
-    } }, "Save Excludes")),
+      if (confirm(filtersChangeText(f.name))) save({ keptFilters: { [f.path]: ta.value.split("\n") } }, () => { exclDraft = null; });
+    } }, "Save Excludes"),
+      exclDraft ? h("button", { class: "btn", onclick: () => { exclDraft = null; drawFolders(); } }, "Undo My Changes") : null),
     subfolderBox(f),
     shareBox(f),
     historyBox(f));
@@ -482,10 +512,13 @@ function subfolderBox(f) {
   return box;
 }
 async function stopKeeping(f) {
-  let text = "Your changes are synced to OpenCloud first. Then the copy on this computer is moved to the trash. The folder stays in OpenCloud.";
+  let text = "Your changes are synced to OpenCloud first. Then the copy on this computer is moved to " + trashWhere() + ". The folder stays in OpenCloud.";
   if (f.state === "failed" && (f.detail || "").includes("is empty or missing")) text = "The copy on this computer is missing or empty, so there is nothing to sync or move to the trash. OpenCloud Bar just stops keeping it here. The folder stays in OpenCloud.";
-  try { const u = await get("unsynced?path=" + encodeURIComponent(f.path)); if (u.unsynced > 0) text += "\n\n" + u.unsynced + " file(s) in it are never synced (build folders, excluded items) and exist only here. They move with it."; } catch (e) { /* ignore */ }
-  if ((f.extraFilters || []).some(l => /^- \/.+\/\*\*$/.test(l))) text += "\n\nSubfolders you unchecked are in OpenCloud as they were; their old copy on this computer goes to the trash with the folder.";
+  let unsynced = -1;
+  try { unsynced = (await get("unsynced?path=" + encodeURIComponent(f.path))).unsynced; } catch (e) { /* unknown */ }
+  if (unsynced > 0) text += "\n\n" + unsynced + " file(s) in it are never synced (build folders, excluded items) and exist only here. They move with it.";
+  else if (unsynced < 0) text += "\n\nCouldn't check whether it holds files that are never synced (build folders, excluded items). Any that do exist only here, and move with it.";
+  if ((f.extraFilters || []).some(l => /^- \/.+\/\*\*$/.test(l))) text += "\n\nSubfolders you unchecked are in OpenCloud as they were; their old copy on this computer goes with the folder.";
   if (confirm("Stop keeping " + f.name + " here?\n\n" + text)) act(() => post("unkeep", { path: f.path }), waits("Started; see the status above"));
 }
 
@@ -664,7 +697,7 @@ function historyBox(f) {
         : h("button", { class: "btn" + (histPick.file === rel ? " primary" : ""), "aria-label": "Show the versions of " + it.name, onclick: () => loadVersions(f, rel) }, it.name)));
   }
   if (!histPick.items.length) list.append("Nothing here.");
-  box.append(h("p", { class: "hint", text: "Choose a file. Restoring a version makes it the current file in OpenCloud; the copy on this computer is kept in the backups (in the app's sync state folder, for 30 days) first. " + afterRestoreText() + " A file with changes that haven't synced yet can't be restored: sync first." }), list);
+  box.append(h("p", { class: "hint", text: "Choose a file. Restoring a version makes it the current file in OpenCloud; the copy on this computer is kept in the backups (in the app's state folder, for 30 days) first. " + afterRestoreText() + " A file with changes that haven't synced yet can't be restored: sync first." }), list);
   if (histPick.file) {
     const vs = histPick.versions;
     const rel = histPick.file;
@@ -817,10 +850,9 @@ function trashWhere() {
 
 function conflicts(main) {
   header(main, "Conflicts");
-  main.append(h("p", { class: "hint", text: "When a file changed on both sides, the newer copy keeps its name and the other is saved next to it as name.conflict1. Keep This Version makes the conflict copy the file (the current one goes to the backups in the sync state folder); Discard moves the conflict copy to " + trashWhere() + ". The next sync applies either to OpenCloud." }),
+  main.append(h("p", { class: "hint", text: "When a file changed on both sides, the newer copy keeps its name and the other is saved next to it as name.conflict1. Keep This Version makes the conflict copy the file (the current one goes to the backups in the app's state folder); Discard moves the conflict copy to " + trashWhere() + ". The next sync applies either to OpenCloud." }),
     h("div", { id: "conflicts-body" }));
   drawConflicts();
-  pollPage(refreshState, 3000);
 }
 function drawConflicts() {
   const body = document.getElementById("conflicts-body");
@@ -835,7 +867,7 @@ function drawConflicts() {
       h("td", { class: "path", text: c.file }), h("td", { text: f.name }), h("td", { text: new Date(c.modified).toLocaleString() }),
       h("td", {},
         h("button", { class: "btn", "aria-label": "Show " + c.file + " in its folder", onclick: () => conflictAct(f, c, "reveal") }, "Show in Folder"),
-        h("button", { class: "btn", "aria-label": "Keep this version: " + c.file, onclick: () => { if (confirm("Keep this version of " + c.original + "?\n\nThe conflict copy replaces the current file. The current file is kept in the backups (in the app's sync state folder, for 30 days). The next sync sends the change to OpenCloud.")) conflictAct(f, c, "keep", "Kept; the next sync sends it to OpenCloud"); } }, "Keep This Version"),
+        h("button", { class: "btn", "aria-label": "Keep this version: " + c.file, onclick: () => { if (confirm("Keep this version of " + c.original + "?\n\nThe conflict copy replaces the current file. The current file is kept in the backups (in the app's state folder, for 30 days). The next sync sends the change to OpenCloud.")) conflictAct(f, c, "keep", "Kept; the next sync sends it to OpenCloud"); } }, "Keep This Version"),
         h("button", { class: "btn danger", "aria-label": "Discard " + c.file, onclick: () => { if (confirm("Discard " + c.file + "?\n\nIt moves to " + trashWhere() + ". The next sync removes it from OpenCloud too.")) conflictAct(f, c, "discard", "Discarded"); } }, "Discard")))))),
     busy ? h("p", { class: "hint", text: "A sync is running; the actions wait until it finishes." }) : null));
 }
@@ -998,16 +1030,16 @@ async function signOut() {
 function textField(label, key, hint, opts) {
   opts = opts || {};
   const inp = h("input", { type: "text", value: S.config[key] || "", placeholder: opts.placeholder || "", disabled: !!opts.disabled });
-  inp.addEventListener("input", () => saveSoon(key, { [key]: inp.value }));
+  inp.addEventListener("change", () => save({ [key]: inp.value })); // when you leave the field or press Enter, never half typed
   return h("div", { class: "row" }, h("label", { text: label }), inp, hint ? h("span", { class: "hint", text: hint }) : null);
 }
 function numField(label, key, hint, min, max) {
   const inp = h("input", { type: "number", value: S.config[key], min, max });
-  inp.addEventListener("input", () => { if (inp.value !== "") saveSoon(key, { [key]: parseInt(inp.value, 10) }); });
+  inp.addEventListener("change", () => { if (inp.value !== "") save({ [key]: parseInt(inp.value, 10) }); });
   return h("div", { class: "row" }, h("label", { text: label }), inp, hint ? h("span", { class: "hint", text: hint }) : null);
 }
 function selectField(label, key, options, hint) {
-  const sel = h("select", {});
+  const sel = h("select", { "data-live": key });
   const cur = String(S.config[key]);
   const opts = options.some(o => String(o[0]) === cur) ? options : options.concat([[S.config[key], String(S.config[key])]]);
   for (const [v, t] of opts) { const o = h("option", { value: String(v), text: t }); if (String(v) === cur) o.selected = true; sel.append(o); }
@@ -1016,13 +1048,13 @@ function selectField(label, key, options, hint) {
 }
 function loginField() {
   const c = S.config, locked = !!c.openAtLoginLocked;
-  const cb = h("input", { type: "checkbox" }); cb.checked = !!c.openAtLogin; cb.disabled = locked;
+  const cb = h("input", { type: "checkbox", "data-live": "openAtLogin" }); cb.checked = !!c.openAtLogin; cb.disabled = locked;
   cb.addEventListener("change", () => save({ openAtLogin: cb.checked }));
   return h("div", { class: "row" }, h("label", { text: "Start at sign-in" }), cb,
     h("span", { class: "hint", text: c.openAtLoginNote ? c.openAtLoginNote : "Open OpenCloud Bar when you sign in to this computer." }));
 }
 function checkField(label, key, hint) {
-  const cb = h("input", { type: "checkbox" }); cb.checked = !!S.config[key];
+  const cb = h("input", { type: "checkbox", "data-live": key }); cb.checked = !!S.config[key];
   cb.addEventListener("change", () => save({ [key]: cb.checked }));
   return h("div", { class: "row" }, h("label", { text: label }), cb, hint ? h("span", { class: "hint", text: hint }) : null);
 }
@@ -1034,7 +1066,7 @@ async function syncPage(main, r) {
   await refreshState();
   if (r !== render) return;
   const kept = S.folders.length > 0;
-  const pausedBox = h("input", { type: "checkbox" }); pausedBox.checked = !!S.status.paused;
+  const pausedBox = h("input", { type: "checkbox", "data-live": "paused" }); pausedBox.checked = !!S.status.paused;
   pausedBox.addEventListener("change", () => setPaused(pausedBox.checked));
   main.append(h("div", { class: "card" },
     h("div", { class: "row" }, h("label", { text: "Pause syncing" }), pausedBox,
@@ -1043,12 +1075,12 @@ async function syncPage(main, r) {
     selectField("Sync every", "syncIntervalSeconds", [[60,"1 minute"],[300,"5 minutes"],[900,"15 minutes"],[1800,"30 minutes"],[3600,"1 hour"]]),
     selectField("Folders synced at once", "syncParallel", [[1,"1"],[2,"2"],[3,"3"],[4,"4"]], "Folders with a change sync first. A folder whose sync takes more than half the interval syncs less often on the interval (changes still sync it)."),
     textField("Local folder", "localRoot", kept ? "Can't change while folders are kept here. Stop keeping them first." : "New kept folders are placed inside this folder.", { disabled: kept }),
-    numField("Parallel transfers", "transfers", "How many files copy at once (1 to 16).", 1, 16),
-    numField("Parallel checks", "checkers", "How many files are compared at once (1 to 32).", 1, 32),
+    numField("Files moved at once (per folder)", "transfers", "1 to 16.", 1, 16),
+    numField("Files checked at once (per folder)", "checkers", "1 to 32.", 1, 32),
     textField("Upload limit", "bwLimitUp", "For syncs and the drive, like 512K (KiB/s) or 2M (MiB/s). Empty: no limit.", { placeholder: "no limit" }),
     textField("Download limit", "bwLimitDown", "Like 512K or 10M. Empty: no limit.", { placeholder: "no limit" })));
-  const ta = h("textarea", { spellcheck: "false", "aria-label": "Common excludes" }); ta.value = S.config.commonFilters.join("\n");
-  main.append(h("div", { class: "card" }, h("h3", { text: "Common excludes" }),
+  const ta = h("textarea", { spellcheck: "false", "aria-label": "Excludes for all folders" }); ta.value = S.config.commonFilters.join("\n");
+  main.append(h("div", { class: "card" }, h("h3", { text: "Excludes for all folders" }),
     h("p", { class: "hint", text: "Files matching these rules are never synced, in any kept folder. One rule per line, like - *.tmp (exclude) or + keep.txt (include)." }),
     ta, h("div", { class: "row" },
       h("button", { class: "btn", onclick: () => { if (confirm(filtersChangeText("every kept folder").replace("every kept folder syncs", "Every kept folder syncs"))) save({ commonFilters: ta.value.split("\n") }); } }, "Save Excludes"),
@@ -1076,12 +1108,11 @@ function drive(main, r) {
       textField("Mount location", "mountPoint", isWin ? "A drive letter like O: or an empty folder." : "An empty folder."),
       isWin ? textField("Volume name", "volumeName") : null, // rclone --volname only works on Windows and macOS
       selectField("Cache size limit", "cacheMaxSize", [["5G","5 GB"],["10G","10 GB"],["20G","20 GB"],["50G","50 GB"],["100G","100 GB"]]),
-      selectField("Keep cached files for", "cacheMaxAge", [["24h","24 hours"],["72h","3 days"],["168h","7 days"]])));
+      selectField("Keep cached files for", "cacheMaxAge", [["24h","1 day"],["72h","3 days"],["168h","7 days"]])));
     main.append(h("div", { class: "card", id: "drive-live" }));
     drawDriveButtons();
     pollDrive(r);
     pollPage(() => pollDrive(r), 2000);
-    pollPage(refreshState, 3000);
   });
 }
 function drawDriveButtons() {
@@ -1091,7 +1122,7 @@ function drawDriveButtons() {
   const btns = h("div", { class: "row" },
     st.driveMounted ? h("button", { class: "btn", onclick: () => act(() => post("eject"), "Drive ejected") }, "Eject Drive")
       : h("button", { class: "btn primary", disabled: !S.config.mountEnabled || st.driveWanted, onclick: () => act(() => post("connect")) }, st.driveWanted ? "Connecting…" : "Connect Drive"),
-    h("button", { class: "btn", disabled: !S.config.mountEnabled, onclick: () => act(() => post("open", { kind: "drive" })) }, "Open Drive Folder"));
+    h("button", { class: "btn", disabled: !st.driveMounted, onclick: () => act(() => post("open", { kind: "drive" })) }, "Open Drive Folder"));
   keepFocus(box, () => box.replaceChildren(h("h3", { text: st.driveMounted ? "Drive is connected" : "Drive is not connected" }), live || h("div", { id: "drive-stats" }), btns));
 }
 async function pollDrive(r) {
@@ -1237,8 +1268,11 @@ window.addEventListener("hashchange", () => { const id = location.hash.slice(1);
   const id = location.hash.slice(1);
   go(SECTIONS.some(s => s[0] === id) ? id : "folders");
   // The tray asks an open window to switch pages (for example About OpenCloud Bar).
+  let asked = 0;
+  setInterval(() => { if (!document.hidden && !sessionExpired) refreshState(true); }, 3000);
   gotoTimer = setInterval(async () => {
-    if (document.hidden) return;
+    if (document.hidden && Date.now() - asked < 600000) return; // now and then, to stay signed in
+    asked = Date.now();
     try { const g = await get("goto"); if (g.section && SECTIONS.some(s => s[0] === g.section)) go(g.section); } catch (e) { /* ignore */ }
   }, 2000);
 })();
