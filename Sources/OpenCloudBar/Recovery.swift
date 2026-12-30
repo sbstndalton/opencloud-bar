@@ -488,6 +488,8 @@ extension StatsFilter {
     /// The fixture of `transferBlocks` in cross/v250_test.go (real rclone v1.76 output) and what
     /// the Go test expects of it. Run at startup in DEBUG builds only (`--self-check` runs it and quits).
     static func selfCheck() {
+        precondition(Partials.matches("a.txt.0123abcd.ocb-part") && !Partials.matches("a.txt.ocb-part") && !Partials.matches("0123abcd.ocb-part")
+                     && !Partials.matches("a.txt.0123abcd.partial"), "BisyncResult self-check: partial names")
         let blocks = "2026/11/18 02:23:32 NOTICE: \n" +
             "Transferred:   \t    1.992 MiB / 4.768 MiB, 42%, 1.992 MiB/s, ETA 1s\n" +
             "Checks:                 0 / 0, -, Listed 3\n" +
@@ -588,3 +590,27 @@ extension BisyncResult {
     }
 }
 #endif
+
+/// The names rclone downloads files under until they are complete: name.<8 hex digits>.ocb-part.
+/// The suffix is our own, so that one left by a run that was cut off can be told from the user's
+/// files: it would sync to OpenCloud as a file of its own.
+enum Partials {
+    static let suffix = ".ocb-part"
+
+    static func matches(_ name: String) -> Bool {
+        guard name.hasSuffix(suffix) else { return false }
+        let parts = name.dropLast(suffix.count).split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count > 1 && parts[parts.count - 1].count == 8 && parts[parts.count - 1].allSatisfy { "0123456789abcdef".contains($0) }
+    }
+
+    /// Deletes what cut-off downloads left in `dir`; how many.
+    static func remove(in dir: URL) -> Int {
+        let fm = FileManager.default
+        var n = 0
+        guard let e = fm.enumerator(at: dir, includingPropertiesForKeys: [.isRegularFileKey]) else { return 0 }
+        for case let u as URL in e where matches(u.lastPathComponent) {
+            if (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true, (try? fm.removeItem(at: u)) != nil { n += 1 }
+        }
+        return n
+    }
+}

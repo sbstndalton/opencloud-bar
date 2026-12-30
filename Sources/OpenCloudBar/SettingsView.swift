@@ -495,7 +495,7 @@ struct DrivePage: View {
                              customLabel: { "\($0) (custom)" }) { v in
                     Task { cacheError = await model.updateConfig { $0.cacheMaxSize = v } }
                 }
-                ChoicePicker(title: "Keep unused files for", choices: Self.ages,
+                ChoicePicker(title: "Keep cached files for", choices: Self.ages,
                              current: model.config.cacheMaxAge == "7d" ? "168h" : model.config.cacheMaxAge,   // "7d": saved before 2.8
                              customLabel: { "\($0) (custom)" }) { v in
                     Task { cacheError = await model.updateConfig { $0.cacheMaxAge = v } }

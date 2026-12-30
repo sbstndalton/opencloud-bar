@@ -180,9 +180,21 @@ enum Pending {
             return "the sync history is from another folder on this Mac"
         }
         if exists(localPathFile), !exists(emptyFile), listingsEmpty(work) {
-            return "the last sync was cut off, and the history went back to when the folder was empty"
+            return "the sync history was lost"   // deletions can't be told from it
         }
         return nil   // no local.txt: from before 2.8
+    }
+
+    /// Copies the listings of a good sync over the older ones that rclone's --recover goes back to
+    /// after a run that was cut off. rclone itself keeps none after a merge, and otherwise the ones
+    /// from a sync earlier: files deleted or excluded since would then look different from what
+    /// they are.
+    static func keepGoodListings(_ work: URL) {
+        guard let (p1, p2) = findListings(work) else { return }
+        for p in [p1, p2] {
+            guard let data = try? Data(contentsOf: p) else { continue }
+            try? data.write(to: work.appendingPathComponent(p.lastPathComponent + "-old"), options: .atomic)
+        }
     }
 
     /// In the work folder after a sync that ended with nothing on either side.

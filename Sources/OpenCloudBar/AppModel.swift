@@ -1256,7 +1256,16 @@ final class AppModel: ObservableObject {
                     "--transfers", String(run.cfg.syncTransfers), "--checkers", String(run.cfg.syncCheckers),
                     "--color", "NEVER", "--log-level", "INFO",
                     "--stats", "2s", "--stats-log-level", "NOTICE",   // progress for the menu (StatsFilter)
-                    "--stats-file-name-length", "0"] + run.cfg.bwLimitArgs + extra   // whole file names in the Transferring: lines
+                    "--stats-file-name-length", "0",   // whole file names in the Transferring: lines
+                    "--partial-suffix", Partials.suffix] + run.cfg.bwLimitArgs + extra
+        let fm = FileManager.default
+        let unfinished = run.work.appendingPathComponent("running")
+        if fm.fileExists(atPath: unfinished.path) {   // the last run was ended, or the Mac went down
+            let local = run.local
+            let n = await Task.detached { Partials.remove(in: local) }.value
+            if n > 0 { Log.line("\(run.f.path): removed \(n) half-downloaded file(s) that a sync left when it was cut off") }
+        }
+        fm.createFile(atPath: unfinished.path, contents: nil)
         let log = Log.url("sync-\(run.f.stateName).log")
         Log.append("\n=== \(Date()) \(kind) of \(run.f.path)\n", to: log)
         let changes = ChangeCollector()   // fed off the main thread, line by line
@@ -1265,10 +1274,11 @@ final class AppModel: ObservableObject {
         transferRun[run.f.key] = nil   // a block of this run still on its way is dropped
         if r.stopped, r.status != 0 {
             // Stopped by this app and gone: a lock it left would hold up the next sync for nothing.
-            let fm = FileManager.default
             for n in (try? fm.contentsOfDirectory(atPath: run.work.path)) ?? [] where n.hasSuffix(".lck") {
                 try? fm.removeItem(at: run.work.appendingPathComponent(n))
             }
+        } else {
+            try? fm.removeItem(at: unfinished)
         }
         let (wrote, over) = changes.localWrites()
         live.ownWrites(run.f.key, wrote, unknown: over || kind != "sync")   // live sync: the run's own writes
@@ -1401,6 +1411,7 @@ final class AppModel: ObservableObject {
         try? fm.removeItem(at: stateFile(run.f, ".drift-parked"))
         try? fm.removeItem(at: stateFile(run.f, ".filters-upgraded"))
         try? run.cfg.serverIdentity(for: run.f).write(to: run.serverFile, atomically: true, encoding: .utf8)
+        Pending.keepGoodListings(run.work)
         Pending.noteEmpty(run.work)   // before local.txt, which says that this note can be trusted
         try? run.local.path.write(to: run.work.appendingPathComponent(Pending.localPathFile), atomically: true, encoding: .utf8)
         status[run.f.key]?.state = .ok

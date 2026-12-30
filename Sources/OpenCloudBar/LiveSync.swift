@@ -405,7 +405,7 @@ final class LiveSync {
     nonisolated static func ignored(_ rel: String, _ names: [String] = ignoredNames) -> Bool {
         let base = (rel as NSString).lastPathComponent
         return rel == Backups.folderName || rel.hasPrefix(Backups.folderName + "/")
-            || base.hasSuffix(".partial") || base.contains(".~tmp~") || Changes.groups(Changes.reConflict, base) != nil
+            || base.hasSuffix(".partial") || base.hasSuffix(Partials.suffix) || base.contains(".~tmp~") || Changes.groups(Changes.reConflict, base) != nil
             || names.contains { fnmatch($0, base, 0) == 0 }
     }
 
