@@ -82,12 +82,13 @@ func signInWith(e *Engine, addr string) {
 		dialogAlert("Sign-in failed", sentence(err))
 		return
 	}
-	if err := e.Reload(); errors.Is(err, errSyncRunning) {
-		e.reloadWhenIdle()
-		e.setMessage("Signed in as " + user + "; it takes effect when the running sync finishes")
+	waits, err := e.reloadOrWait()
+	if waits {
+		e.setMessage("Signed in as " + user + takesEffectLater)
 		e.notify()
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		dialogAlert("OpenCloud Bar", "Signed in as "+user+", but the new settings couldn't be applied yet: "+err.Error())
 		return
 	}
@@ -258,4 +259,12 @@ func openRelease(u UpdateState) {
 	if err := openURL(link); err != nil {
 		dialogAlert("OpenCloud Bar", "Open this page in your browser: "+link)
 	}
+}
+
+// stopNow is Stop Current Sync from the page or the command line.
+func stopNow(e *Engine) error {
+	if !e.StopSync() {
+		return errors.New("nothing is syncing right now")
+	}
+	return nil
 }

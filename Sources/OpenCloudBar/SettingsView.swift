@@ -362,9 +362,11 @@ struct SyncPage: View {
                              label: "Excludes for all folders",
                              disabledReason: model.syncing ? "Wait for the running sync to finish to change excludes." : nil,
                              restoreDefaults: Config().commonFilters) { lines in
-                    guard model.confirm("Change the excludes for all folders?",
-                                        AppModel.filtersChangeText("Each kept folder"),
-                                        button: "Change Excludes") else { return nil }
+                    guard await model.dialog({
+                        model.confirm("Change the excludes for all folders?",
+                                      AppModel.filtersChangeText("Each kept folder"),
+                                      button: "Change Excludes")
+                    }) else { return nil }
                     return await model.updateConfig { $0.commonFilters = lines }
                 }
             }

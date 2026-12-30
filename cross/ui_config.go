@@ -420,22 +420,27 @@ func (e *Engine) serveConfigPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"saved": true, "restartRequired": restart}
-	if err := e.Reload(); err != nil {
-		if !errors.Is(err, errSyncRunning) {
-			resp["error"] = "Saved, but couldn't apply: " + err.Error()
-			writeJSON(w, http.StatusConflict, resp)
-			return
-		}
-		// Reload waits for the running sync. Saved already; apply as soon as it finishes.
+	waits, err := e.reloadOrWait()
+	if err != nil {
+		resp["error"] = "Saved, but couldn't apply: " + err.Error()
+		writeJSON(w, http.StatusConflict, resp)
+		return
+	}
+	if waits {
 		resp["pending"] = true
-		e.reloadWhenIdle()
 	}
 	writeJSON(w, 200, resp)
 }
 
-// reloadWhenIdle applies the saved settings when the running syncs end (runsIdle); no folder
-// starts before that.
-func (e *Engine) reloadWhenIdle() {
+// reloadOrWait applies the settings on disk now or, while syncs run, when they end (runsIdle;
+// no folder starts before that). waits: later.
+func (e *Engine) reloadOrWait() (waits bool, err error) {
+	if err = e.Reload(); !errors.Is(err, errSyncRunning) {
+		return false, err
+	}
 	reloadRetrying.Store(true)
 	go e.runsIdle() // in case the last run ended just now
+	return true, nil
 }
+
+const takesEffectLater = "; it takes effect when the running sync finishes"

@@ -16,7 +16,11 @@ enum Shell {
         return env
     }
 
-    struct Result { let status: Int32; let output: String }
+    struct Result {
+        let status: Int32
+        let output: String
+        var stopped = false   // this app stopped it (AppModel.stopProcess)
+    }
 
     /// Passes a pipe's data to `into` until its end, on a background thread. `group` is left
     /// once everything was passed on, so what a tool wrote just before it exited isn't lost.

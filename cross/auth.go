@@ -437,7 +437,10 @@ func writeAuthState(st authState) error {
 // app folder is used and the log says so.
 func saveRefreshToken(account, token string) error {
 	if err := keyring.Set(keyringService, account, token); err == nil {
-		_ = os.Remove(refreshFallback())
+		// The file would win over the store (loadRefreshToken): if it can't go, empty it.
+		if err := os.Remove(refreshFallback()); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			_ = os.WriteFile(refreshFallback(), nil, 0o600)
+		}
 		return nil
 	} else {
 		appLog("credential store unavailable (%v); keeping the refresh token in %s", err, refreshFallback())

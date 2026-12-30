@@ -289,10 +289,10 @@ func (u *webUI) handler(e *Engine) http.Handler {
 		}
 		jsonOK(w, nil)
 	})
-	mux.HandleFunc("POST /ui/api/stop", func(w http.ResponseWriter, r *http.Request) { e.StopSync(); jsonOK(w, nil) })
+	mux.HandleFunc("POST /ui/api/stop", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, stopNow(e)) })
 	mux.HandleFunc("POST /ui/api/connect", func(w http.ResponseWriter, r *http.Request) { e.Connect(); jsonOK(w, nil) })
 	mux.HandleFunc("POST /ui/api/eject", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, e.Eject()) })
-	mux.HandleFunc("POST /ui/api/reload", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, e.Reload()) })
+	mux.HandleFunc("POST /ui/api/reload", func(w http.ResponseWriter, r *http.Request) { _, err := e.reloadOrWait(); jsonOK(w, err) })
 	mux.HandleFunc("POST /ui/api/setup", func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
 			ServerURL string `json:"serverURL"` // typed on the page: no dialog needed
@@ -647,6 +647,11 @@ type uiFolder struct {
 func (e *Engine) uiState() map[string]any {
 	st := e.Status()
 	cfg := e.config()
+	if reloadRetrying.Load() { // saved, and in effect when the running sync ends: show what was saved
+		if next, err := loadConfig(); err == nil {
+			cfg = next
+		}
+	}
 	folders := make([]uiFolder, 0, len(st.Folders))
 	for _, f := range st.Folders {
 		uf := uiFolder{FolderStatus: f, Remote: f.Path, ExtraFilters: []string{}}

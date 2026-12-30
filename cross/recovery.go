@@ -21,6 +21,7 @@ const (
 	outcomeDrift                      // listings say the two sides differ ("out of sync"): a merge fixes it
 	outcomeNeedsResync                // sync history unusable for another reason (listings lost)
 	outcomeFiltersChanged             // the filters file changed since the last sync: rclone wants a resync
+	outcomeEmptySide                  // everything on one side is gone; side says which
 	outcomeBigChange                  // safety abort: too many deletes, or all files changed on one side
 	outcomeSignedOut                  // the token command said the sign-in is gone
 	outcomeLocked                     // a sync that was cut off still holds the lock: it expires by itself
@@ -77,10 +78,10 @@ func classifyBisync(out string, timedOut bool) bisyncResult {
 			}
 		}
 		return r
-	case strings.Contains(out, "Empty current Path1 listing. "): // everything is gone on one side
-		return bisyncResult{outcome: outcomeBigChange, side: "Path1"}
+	case strings.Contains(out, "Empty current Path1 listing. "): // everything (not excluded) is gone there
+		return bisyncResult{outcome: outcomeEmptySide, side: "Path1"}
 	case strings.Contains(out, "Empty current Path2 listing. "):
-		return bisyncResult{outcome: outcomeBigChange, side: "Path2"}
+		return bisyncResult{outcome: outcomeEmptySide, side: "Path2"}
 	case strings.Contains(out, "Safety abort: ") || strings.Contains(out, "Failed to bisync: too many deletes") ||
 		strings.Contains(out, "Failed to bisync: all files were changed"):
 		r := bisyncResult{outcome: outcomeBigChange}
@@ -99,6 +100,11 @@ func classifyBisync(out string, timedOut bool) bisyncResult {
 		return bisyncResult{outcome: outcomeFiltersChanged}
 	case strings.Contains(out, "prior lock file found: "):
 		return bisyncResult{outcome: outcomeLocked}
+	// The listings are gone or were put back to an empty one (a merge cut off early). rclone calls
+	// that retryable too, but every retry ends the same way.
+	case strings.Contains(out, "cannot find prior Path1 or Path2 listings"), strings.Contains(out, "empty prior Path1 listing"),
+		strings.Contains(out, "empty prior Path2 listing"):
+		return bisyncResult{outcome: outcomeNeedsResync}
 	case strings.Contains(out, "retryable without --resync"):
 		return bisyncResult{outcome: outcomeFailed}
 	case strings.Contains(out, "Must run --resync") || strings.Contains(out, "--resync to recover"):

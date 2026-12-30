@@ -279,11 +279,52 @@ func historyProblem(r folderRun) error {
 	if b, err := os.ReadFile(filepath.Join(r.work, localPathFile)); err == nil && string(b) != r.local {
 		return errors.New("the sync history is from another folder on this computer")
 	}
+	if emptyListings(r.work) && !exists(filepath.Join(r.work, emptyNote)) {
+		return errors.New("the sync history was lost") // deletions can't be told from it
+	}
 	return nil // no local.txt: from before 2.8
 }
 
-// emptyHistory: the folder's last listings are there and hold nothing, on either side.
+// keepGoodListings copies the listings of a good sync over the older ones that rclone's --recover
+// goes back to after a run that was cut off. rclone itself keeps none after a merge, and else the
+// ones from a sync earlier: files deleted or excluded since would then look different from what
+// they are.
+func keepGoodListings(work string) {
+	p1, p2, ok := findListings(work)
+	if !ok {
+		return
+	}
+	for _, p := range []string{p1, p2} {
+		if b, err := os.ReadFile(p); err == nil {
+			_ = writePrivateFile(p+"-old", b)
+		}
+	}
+}
+
+// emptyNote is the file in the work folder that says the folder was empty on both sides at its
+// last good sync.
+const emptyNote = "empty"
+
+// emptyHistory: the folder's last good sync found nothing on either side. The listings alone
+// don't tell: after a run that was cut off, rclone goes back to an older one, which can be empty.
 func emptyHistory(work string) bool {
+	if exists(filepath.Join(work, localPathFile)) { // synced by 2.8 or later
+		return exists(filepath.Join(work, emptyNote))
+	}
+	return emptyListings(work)
+}
+
+// noteEmpty records after a good sync whether both sides hold nothing.
+func noteEmpty(work string) {
+	if p := filepath.Join(work, emptyNote); emptyListings(work) {
+		_ = os.WriteFile(p, nil, 0o600)
+	} else {
+		_ = os.Remove(p)
+	}
+}
+
+// emptyListings: the folder's last listings are there and hold nothing, on either side.
+func emptyListings(work string) bool {
 	p1, p2, ok := findListings(work)
 	for _, p := range []string{p1, p2} {
 		if !ok {

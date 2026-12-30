@@ -172,17 +172,39 @@ enum Pending {
     /// are from another server or account, or another local folder. Everything missing there
     /// would then look deleted, and keeping it deleted would move the user's files away.
     static func historyProblem(work: URL, identity: String, local: URL) -> String? {
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: work.appendingPathComponent(name).path) }
         if (try? String(contentsOf: work.appendingPathComponent("server.txt"), encoding: .utf8)) != identity {
             return "the sync history is from another server or account"
         }
         if let was = try? String(contentsOf: work.appendingPathComponent(localPathFile), encoding: .utf8), was != local.path {
             return "the sync history is from another folder on this Mac"
         }
+        if exists(localPathFile), !exists(emptyFile), listingsEmpty(work) {
+            return "the last sync was cut off, and the history went back to when the folder was empty"
+        }
         return nil   // no local.txt: from before 2.8
     }
 
-    /// The folder's last listings are there and hold nothing, on either side.
+    /// In the work folder after a sync that ended with nothing on either side.
+    private static let emptyFile = "empty"
+
+    /// After each good sync: notes whether the folder is empty.
+    static func noteEmpty(_ work: URL) {
+        let u = work.appendingPathComponent(emptyFile)
+        if listingsEmpty(work) { FileManager.default.createFile(atPath: u.path, contents: nil) } else { try? FileManager.default.removeItem(at: u) }
+    }
+
+    /// The folder was empty on both sides at its last good sync. The note says so, not the
+    /// listings: after a sync that was cut off, rclone goes back to older ones, and those can be
+    /// from before the folder held anything. (Before 2.8 there is no note, and no local.txt.)
     static func emptyHistory(_ work: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: work.appendingPathComponent(localPathFile).path) else { return listingsEmpty(work) }
+        return fm.fileExists(atPath: work.appendingPathComponent(emptyFile).path)
+    }
+
+    /// The folder's last listings are there and hold nothing, on either side.
+    private static func listingsEmpty(_ work: URL) -> Bool {
         guard let (p1, p2) = findListings(work) else { return false }
         return [p1, p2].allSatisfy { p in
             guard let size = (try? FileManager.default.attributesOfItem(atPath: p.path))?[.size] as? Int, size <= 1024,   // one header line
@@ -458,11 +480,17 @@ extension Pending {
         put(localPathFile, here.path)
         precondition(historyProblem(work: work, identity: "a", local: here) == nil, "Pending self-check: same folder")
         precondition(!emptyHistory(work), "Pending self-check: no history")
+        try? fm.removeItem(at: work.appendingPathComponent(localPathFile))
         put("x.path1.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")
         put("x.path2.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")
         precondition(emptyHistory(work), "Pending self-check: empty history")
         put("x.path2.lst", "- 3 - - 2026-12-01T14:37:47.608870658+0000 \"x.txt\"\n")
         precondition(!emptyHistory(work), "Pending self-check: one side has a file")
+        noteEmpty(work); put(localPathFile, here.path)
+        put("x.path2.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")   // rclone went back to an old one
+        precondition(!emptyHistory(work) && historyProblem(work: work, identity: "a", local: here) != nil, "Pending self-check: only the note counts")
+        noteEmpty(work)
+        precondition(emptyHistory(work), "Pending self-check: noted as empty")
     }
 }
 #endif

@@ -246,15 +246,23 @@ func (e *Engine) authReady() bool {
 func (e *Engine) noteAuthResultLocked(err error, now time.Time) bool {
 	if err == nil {
 		e.authRetryAt, e.authBackoff, e.authLastError = time.Time{}, 0, ""
+		if strings.HasPrefix(e.message, signInCheckFailed) {
+			e.message = ""
+		}
 		return false
 	}
 	e.authBackoff = min(max(2*e.authBackoff, 30*time.Second), 5*time.Minute)
 	e.authRetryAt = now.Add(e.authBackoff)
 	msg := err.Error()
+	if e.authBackoff >= 2*time.Minute { // not just a moment's trouble
+		e.message = signInCheckFailed + msg
+	}
 	logError := msg != e.authLastError
 	e.authLastError = msg
 	return logError
 }
+
+const signInCheckFailed = "Couldn't check the sign-in, so nothing syncs; trying again: "
 
 // errUploadsUnknown: Quit and Sign Out ask first when the upload count can't be read (fail closed).
 var errUploadsUnknown = errors.New("couldn't check whether files written to the drive have finished uploading")
@@ -1084,9 +1092,9 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	marker := cfg.statePath(f, ".initialised")
 	initialised := exists(marker)
 	work := cfg.workPath(f)
-	// A folder that was empty on both sides at its last sync has an empty history, which bisync
-	// refuses for good ("empty prior Path1 listing"). Nothing was there, so no deletion can be
-	// waiting: it merges as on its first sync.
+	// A folder that was empty on both sides at its last good sync has an empty history, which
+	// bisync refuses for good ("empty prior Path1 listing"). Nothing was there, so no deletion can
+	// be waiting: it merges as on its first sync, again and again until one finishes.
 	emptyBefore := initialised && mode == modeNormal && emptyHistory(work)
 	first := !initialised || mode == modeRepair || emptyBefore
 	local := cfg.Local(f)
@@ -1140,6 +1148,9 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		e.setState(f, StFailed, "no connection to server")
 		return stillParked()
 	}
+	if emptyBefore {
+		_ = os.Remove(marker)
+	}
 	if first {
 		_ = os.MkdirAll(local, 0o700)
 	}
@@ -1158,7 +1169,8 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	// A retry for listing drift or an approved delete still uses the filter set that produced
 	// its listings. Apply pending excludes on a subsequent normal sync.
 	if string(previous) != nextFilters && mode != modeAllowBigDeletion && mode != modeDriftRetry {
-		flushOld := readErr == nil && !first && mode == modeNormal
+		// (Not when an earlier change's merge was cut off: the history isn't the old set's.)
+		flushOld := readErr == nil && !first && mode == modeNormal && !exists(cfg.statePath(f, ".filters-upgraded"))
 		if flushOld {
 			// Finish the old sync first so outstanding deletes reach the other side.
 			e.logLine("%s: the excludes changed; syncing once with the old ones first", f.Path)
@@ -1187,6 +1199,9 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	}
 	if mode == modeExcludesRecover {
 		return e.recoverExcludes(r, parkedReason)
+	}
+	if mode == modeNormal && !first && exists(cfg.statePath(f, ".filters-upgraded")) {
+		return e.filtersUpgradeMerge(r) // it was cut off last time; a plain sync would see deletions
 	}
 	if mode == modeRepair && e.takeRepairKeep(f.Key()) {
 		// The user chose to keep the deletions found before: carry them across first, so the
@@ -1235,9 +1250,6 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		e.logLine("%s: still needs repair (plain sync failed)", f.Path)
 		return stillParked()
 	}
-	if mode == modeNormal && res.outcome == outcomeFiltersChanged && exists(cfg.statePath(f, ".filters-upgraded")) {
-		return e.filtersUpgradeMerge(r)
-	}
 	if res.outcome != outcomeDrift {
 		e.syncFailed(r, res, out)
 		return false
@@ -1273,8 +1285,10 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 // filtersUpgradeMerge is the one merge after the folder's filters changed: an upgrade changed
 // the app's own filter line, or the user changed the excludes (Change Excludes, Choose
 // Subfolders, the common excludes; the marker is written when the change is applied).
-// It is a normal backed-up merge (newer wins, older copies kept), tried once, and doesn't count
-// toward the daily automatic-merge limit. An emptied side is never merged into.
+// It is a normal backed-up merge (newer wins, older copies kept) and doesn't count toward the
+// daily automatic-merge limit. The marker stays until a merge finishes (syncSucceeded): after one
+// that was cut off, a plain sync would take the excluded files for deleted ones. An emptied side
+// is never merged into.
 func (e *Engine) filtersUpgradeMerge(r folderRun) bool {
 	f := r.f
 	if localMissingOrEmpty(r.local) {
@@ -1285,13 +1299,8 @@ func (e *Engine) filtersUpgradeMerge(r folderRun) bool {
 		e.setState(f, StFailed, problem)
 		return false
 	}
-	marker := r.cfg.statePath(f, ".filters-upgraded")
-	_ = os.Remove(marker) // once: if it doesn't work, the folder asks for Repair as usual
 	e.logLine("%s: the excludes changed; merging once, newer copy wins", f.Path)
-	ok, outcome := e.merge(r, "merge (excludes changed)", "")
-	if !ok && outcome == outcomeInterrupted {
-		_ = os.WriteFile(marker, nil, 0o600) // it didn't happen: try again next time
-	}
+	ok, _ := e.merge(r, "merge (excludes changed)", "")
 	return ok
 }
 
@@ -1373,13 +1382,12 @@ const syncMaxLock = "2m"
 func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, error) {
 	// INFO: bisync then says what it copies and deletes, for Recent Changes (changes.go), and
 	// a merge's every copy can be checked afterwards.
-	level := "INFO"
 	args := []string{"bisync", r.local, r.cfg.RemoteFor(r.f) + r.f.Path,
 		"--workdir", r.work, "--filters-file", r.filters,
 		"--create-empty-src-dirs", "--compare", "size,modtime",
 		"--resilient", "--recover", "--max-lock", syncMaxLock, "--max-delete", "25", "--color", "NEVER",
 		"--conflict-resolve", "newer", "--conflict-loser", "num",
-		"--transfers", strconv.Itoa(r.cfg.syncTransfers()), "--checkers", strconv.Itoa(r.cfg.syncCheckers()), "--log-level", level,
+		"--transfers", strconv.Itoa(r.cfg.syncTransfers()), "--checkers", strconv.Itoa(r.cfg.syncCheckers()), "--log-level", "INFO",
 		"--stats", "2s", "--stats-log-level", "NOTICE", // progress for the menu (activity.go)
 		"--stats-file-name-length", "0"} // whole file names in the Transferring: lines
 	args = append(args, bwLimitArgs(r.cfg.BwLimitUp, r.cfg.BwLimitDown)...)
@@ -1410,8 +1418,15 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 	}
 	e.mu.Unlock()
 	out, err := e.runCommand(r.cfg, syncHardTimeout, syncIdleTimeout, progress, sf, r.cfg.Rclone(), args...)
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, errStopped) {
 		out += "\ncontext canceled"
+	}
+	if errors.Is(err, errStopped) || errors.Is(err, context.DeadlineExceeded) {
+		// We ended it, and it is gone: its lock (left when it had to be killed) guards nothing.
+		locks, _ := filepath.Glob(filepath.Join(r.work, "*.lck"))
+		for _, l := range locks {
+			_ = os.Remove(l)
+		}
 	}
 	sf.Flush()
 	e.setTransfers(key, nil) // the run is over (sf is closed, so nothing re-adds them)
@@ -1437,6 +1452,8 @@ func (e *Engine) syncSucceeded(r folderRun) {
 	_ = os.Remove(r.cfg.statePath(r.f, ".drift-parked"))
 	_ = os.Remove(r.cfg.statePath(r.f, ".filters-upgraded"))
 	_ = os.WriteFile(r.serverFile, []byte(r.cfg.ServerIdentityFor(r.f)), 0o600)
+	noteEmpty(r.work)
+	keepGoodListings(r.work)
 	_ = os.WriteFile(filepath.Join(r.work, localPathFile), []byte(r.local), 0o600)
 	e.updateConflicts(r.cfg, r.f)
 	e.setState(r.f, StOK, "")
@@ -1465,6 +1482,13 @@ func (e *Engine) syncFailed(r folderRun, res bisyncResult, out string) {
 		}
 	case outcomeLocked:
 		e.setState(f, StSkipped, "the last sync was cut off; it continues in a few minutes")
+	case outcomeEmptySide:
+		// Never a deletion to allow: rclone wouldn't carry it across, and it may be an unplugged disk.
+		text := missingRemoteText
+		if res.side == "Path1" {
+			text = missingLocalText(f.DisplayName())
+		}
+		e.setState(f, StFailed, text)
 	case outcomeBigChange:
 		// An emptied copy isn't a deletion the user made: never offer to apply it to the other side.
 		if res.side != "Path2" && localMissingOrEmpty(r.local) {
@@ -1569,18 +1593,22 @@ type child struct {
 	interrupted bool
 }
 
+var interruptChild = interrupt // replaced in tests: on Windows it can only end the program
+
 // interruptLocked asks a child to stop, once: rclone takes a second interrupt as "stop now" and
 // skips saving bisync's state. The caller holds e.mu.
 func (e *Engine) interruptLocked(cmd *exec.Cmd) {
 	if c := e.cmds[cmd]; c != nil && !c.interrupted {
 		c.interrupted = true
-		interrupt(cmd)
+		interruptChild(cmd)
 	}
 }
 
-// StopSync stops the running syncs (the menu's Stop Current Sync): each finishes its current
-// file and saves its state, and the folder's next sync carries on from there. Folders waiting
-// to sync wait for the next interval or change. False: nothing was syncing.
+// StopSync stops the running syncs (the menu's Stop Current Sync). The folder's next sync
+// carries on from there: on Linux rclone finishes its current file and saves its state, on
+// Windows it can only be ended, and goes back to its last good state. The interval's waiting
+// folders wait for the next one; a noted change is tried again after the usual gap. False:
+// nothing was syncing.
 func (e *Engine) StopSync() bool {
 	e.mu.Lock()
 	n := 0
@@ -1591,6 +1619,14 @@ func (e *Engine) StopSync() bool {
 		}
 	}
 	if n > 0 {
+		for _, it := range e.work {
+			if it.prio {
+				e.queueLocked(it.key)
+			}
+		}
+		for key := range e.queued {
+			e.waitAgainLocked(key)
+		}
 		e.work, e.queued = nil, nil
 		e.message = stoppingText
 	}
@@ -1601,6 +1637,9 @@ func (e *Engine) StopSync() bool {
 	}
 	return n > 0
 }
+
+// errStopped: the app interrupted this command (Stop Current Sync, Quit).
+var errStopped = errors.New("stopped")
 
 const stoppingText = "Stopping the sync…"
 
@@ -1660,13 +1699,12 @@ func (e *Engine) runCommand(cfg Config, timeout, idle time.Duration, progress <-
 	if err != nil {
 		return "", err
 	}
-	if idle > 0 {
-		e.mu.Lock()
-		if c := e.cmds[cmd]; c != nil {
-			c.sync = true
-		}
-		e.mu.Unlock()
+	e.mu.Lock()
+	c := e.cmds[cmd]
+	if c != nil {
+		c.sync = idle > 0
 	}
+	e.mu.Unlock()
 	hard := time.NewTimer(timeout)
 	defer hard.Stop()
 	var inactivity *time.Timer
@@ -1680,6 +1718,11 @@ wait:
 	for {
 		select {
 		case err := <-done:
+			e.mu.Lock()
+			if err != nil && c != nil && c.interrupted {
+				err = errStopped // whatever its output says
+			}
+			e.mu.Unlock()
 			return buf.String(), err
 		case <-progress:
 			inactivity.Reset(idle)
@@ -2047,7 +2090,17 @@ func (e *Engine) UnsyncedCount(path string) int {
 	return max(0, lines(all)-lines(synced))
 }
 
-// Unkeep does a final sync, then moves the local copy to the trash (or a holding folder).
+// stuck: the folder can't sync until the user decides something, or a side of it is gone.
+func (e *Engine) stuck(f KeptFolder) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	s := e.status[f.Key()]
+	return s != nil && (s.State == StNeedsRepair || s.State == StBigDeletion ||
+		s.State == StFailed && (s.Detail == missingRemoteText || s.Detail == missingLocalText(f.DisplayName())))
+}
+
+// Unkeep does a final sync, then moves the local copy to the trash (or a holding folder). A
+// folder that is stuck can't sync first: its copy stays where it is.
 func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error) {
 	f, ok := e.find(path)
 	if !ok {
@@ -2063,9 +2116,13 @@ func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error
 		cfg := e.config()
 		local := cfg.Local(f)
 		move := !localMissingOrEmpty(local)
+		leave := false // the copy stays where it is
 		if move && !e.syncFolder(f, modeNormal) {
-			result(fmt.Errorf("couldn't sync %q; nothing was removed", f.DisplayName()))
-			return
+			if !e.stuck(f) {
+				result(fmt.Errorf("couldn't sync %q; nothing was removed", f.DisplayName()))
+				return
+			}
+			move, leave = false, true
 		}
 		e.mu.Lock()
 		// Remove just this entry from the file's kept list.
@@ -2100,7 +2157,12 @@ func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error
 			_ = os.Remove(cfg.statePath(f, suffix))
 		}
 		_ = os.Remove(cfg.filtersPath(f))
+		_ = os.Remove(cfg.filtersPath(f) + ".md5") // rclone's
 		forgetChanges(cfg, f.Key())
+		if leave {
+			result(fmt.Errorf("Stopped keeping %q; its files stay at %s, because they couldn't be synced first", f.DisplayName(), local))
+			return
+		}
 		if move {
 			if err := moveToTrash(local); err != nil {
 				result(fmt.Errorf("stopped keeping %q, but couldn't move its local copy to %s: %w", f.DisplayName(), trashName(), err))

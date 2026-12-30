@@ -112,7 +112,7 @@ final class ServerInfoStore: ObservableObject {
     func refresh(_ config: Config, signedIn: Bool) {
         let id = Self.identity(config, signedIn: signedIn)
         guard !loading else {
-            if id != loadedFor { again = (config, signedIn) }
+            again = id != loadedFor ? (config, signedIn) : nil
             return
         }
         if let was = loadedFor, was != id { account = nil; accountError = nil; facts = nil; factsError = nil }

@@ -128,14 +128,16 @@ final class LiveSync {
         }
         if !want.isEmpty, timer == nil {
             var n = 0
-            timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.tick()
                     n += 1
                     if n % 60 == 0 { self?.update() }   // folders that appeared (or came back)
                 }
             }
-            timer?.tolerance = 0.2   // lets macOS wake up for several timers at once
+            t.tolerance = 0.2   // lets macOS wake up for several timers at once
+            timer = t
+            AppModel.schedule(t)
         } else if want.isEmpty {
             timer?.invalidate()
             timer = nil
@@ -234,14 +236,15 @@ final class LiveSync {
         return trigger
     }
 
-    /// The server check kept these folders from starting: the change stays noted and is tried
-    /// again after the usual gap, not at the next safety check.
+    /// These folders were to sync and didn't start (the server check, Stop Current Sync): the
+    /// change stays noted and is tried again after the usual gap, not at the next safety check.
     func notStarted(_ keys: [String]) {
         let now = Date()
         for key in keys {
-            guard let trigger = triggered.removeValue(forKey: key), var lf = folders[key] else { continue }
+            let trigger = triggered.removeValue(forKey: key)   // nil: a new folder, or changed excludes
+            guard var lf = folders[key] else { model.setPending(key, false); continue }   // live sync is off: the timer has it
             if !lf.pending { lf.pending = true; lf.first = now }
-            if trigger == "server change" { lf.server = true } else { lf.local = true }
+            if trigger == "server change" { lf.server = true } else if trigger != nil { lf.local = true }
             lf.last = now
             lf.lastLive = now
             folders[key] = lf
@@ -523,13 +526,13 @@ final class FolderEventStream {
         }
     }
 
-    /// Only tags, permissions or other attributes changed (Finder and Spotlight do that all the
-    /// time): nothing a sync would carry across.
+    /// Only tags, the owner or other attributes changed (Finder and Spotlight do that all the
+    /// time): nothing a sync would carry across. ItemInodeMetaMod can be a new modification time.
     static func metadataOnly(_ flags: Int) -> Bool {
-        let meta = kFSEventStreamEventFlagItemInodeMetaMod | kFSEventStreamEventFlagItemFinderInfoMod
-            | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod
+        let meta = kFSEventStreamEventFlagItemFinderInfoMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod
         let real = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
             | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified
+            | kFSEventStreamEventFlagItemInodeMetaMod
         return flags & meta != 0 && flags & real == 0
     }
 

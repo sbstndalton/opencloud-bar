@@ -14,6 +14,8 @@ struct BisyncResult: Equatable {
         case filtersChanged
         /// safety abort: too many deletes, or all files changed on one side
         case bigChange
+        /// one side holds nothing any more: a missing disk or folder, never applied to the other
+        case emptySide
         case signedOut
         /// a sync that was cut off still holds the lock: it expires by itself
         case locked
@@ -23,7 +25,7 @@ struct BisyncResult: Equatable {
     var outcome: Outcome
     /// drift: the first file whose listings differ
     var path: String?
-    /// big change: "Path1" (this Mac) or "Path2" (OpenCloud), if rclone said
+    /// big change or empty side: "Path1" (this Mac) or "Path2" (OpenCloud), if rclone said
     var side: String?
     /// interrupted because it ran too long (not quit or sleep)
     var timeout = false
@@ -43,6 +45,12 @@ struct BisyncResult: Equatable {
     /// that it got a signal is at INFO.
     static func verdictText(_ out: String) -> String {
         out.split(separator: "\n", omittingEmptySubsequences: false).filter { !isFileLine($0) }.joined(separator: "\n")
+    }
+
+    static func classify(_ r: Shell.Result) -> BisyncResult {
+        // Stopped by this app: cut off, even if it was killed before it could say so.
+        if r.stopped { return .init(outcome: .interrupted, timeout: r.status == 124) }
+        return classify(r.output, timedOut: r.status == 124)
     }
 
     /// Order matters: after drift, --recover falls back to old listings that disagree the same
@@ -67,9 +75,9 @@ struct BisyncResult: Equatable {
             }
             return r
         }
-        // Everything is gone on one side.
+        // Everything is gone on one side (rclone refuses that even with --force).
         for side in ["Path1", "Path2"] where out.contains("Empty current \(side) listing. ") {
-            return .init(outcome: .bigChange, side: side)
+            return .init(outcome: .emptySide, side: side)
         }
         if out.contains("Safety abort: ") || out.contains("Failed to bisync: too many deletes")
             || out.contains("Failed to bisync: all files were changed") {
@@ -83,6 +91,8 @@ struct BisyncResult: Equatable {
         // rclone also says "retryable" here (--resilient), but retrying would fail forever.
         if out.contains("filters file has changed") { return .init(outcome: .filtersChanged) }
         if out.contains("prior lock file found: ") { return .init(outcome: .locked) }
+        // Also called "retryable", but without (or with empty) listings every run ends like this one.
+        if out.contains("cannot find prior Path1 or Path2 listings") || out.contains("empty prior Path") { return .init(outcome: .needsResync) }
         if out.contains("retryable without --resync") { return .init(outcome: .failed) }
         if out.contains("Must run --resync") || out.contains("--resync to recover") { return .init(outcome: .needsResync) }
         return .init(outcome: .failed)
@@ -563,9 +573,14 @@ extension BisyncResult {
         }
         precondition(outcome("2026/12/30 10:00:00 INFO  : Signal received: interrupt\nNOTICE: Failed to bisync: x") == .interrupted, "BisyncResult self-check: signal")
         let gone = classify("2026/12/30 10:00:00 ERROR : Empty current Path1 listing. Cannot sync to an empty directory: /x.lst" + end, timedOut: false)
-        precondition(gone.outcome == .bigChange && gone.side == "Path1", "BisyncResult self-check: emptied side")
+        precondition(gone.outcome == .emptySide && gone.side == "Path1", "BisyncResult self-check: emptied side")
         precondition(outcome("ERROR : Bisync critical error: prior lock file found: /x.lck" + end) == .locked, "BisyncResult self-check: lock")
         precondition(outcome("ERROR : Bisync critical error: filters file has changed (must run --resync): /x" + end) == .filtersChanged, "BisyncResult self-check: filters")
+        precondition(outcome("ERROR : Bisync critical error: cannot find prior Path1 or Path2 listings, likely due to critical error on prior run" + end) == .needsResync,
+                     "BisyncResult self-check: listings lost")
+        precondition(outcome("ERROR : Bisync critical error: empty prior Path1 listing: /x.lst" + end) == .needsResync, "BisyncResult self-check: empty listing")
+        let killed = classify(Shell.Result(status: 9, output: "x: Failed to copy", stopped: true))
+        precondition(killed.outcome == .interrupted && !killed.timeout, "BisyncResult self-check: stopped by the app")
         let drift = classify("ERROR : -  Modtime not equal in listing. Path1: 2026-11-15 10:18:32 +0000 UTC, Path2: 2026-11-15 10:27:49 +0000 UTC - AI thing - copy/notes.md", timedOut: false)
         precondition(drift.outcome == .drift && drift.path == "AI thing - copy/notes.md", "BisyncResult self-check: drift \(drift)")
         precondition(!StatsFilter.isProgress("2026/12/30 10:00:00 INFO  : lock file renewed for 2m0s. New expiration: x") && !StatsFilter.isProgress(" ")

@@ -158,7 +158,7 @@ struct MenuContent: View {
         Button("Sync Now") { model.syncNow() }
             .disabled(model.needsSignIn || model.config.paused)
             .keyboardShortcut("s")
-        if model.syncing {
+        if model.canStopSync {
             Button("Stop Current Sync") { model.stopCurrentSync() }
         }
         if model.config.paused {

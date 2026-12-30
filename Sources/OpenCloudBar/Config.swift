@@ -641,7 +641,7 @@ extension Config {
         precondition(LogReader.redact("Authorization: Bearer abcdefgh12345") == "Authorization: Bearer [hidden]"
                      && LogReader.redact("a.txt: Copied (new)") == "a.txt: Copied (new)", "Config self-check: redact")
         precondition(FolderEventStream.metadataOnly(0x8000 | 0x10000) && !FolderEventStream.metadataOnly(0x8000 | 0x1000)
-                     && !FolderEventStream.metadataOnly(0x100), "Config self-check: file events")
+                     && !FolderEventStream.metadataOnly(0x100) && !FolderEventStream.metadataOnly(0x8000 | 0x400), "Config self-check: file events")
     }
 }
 #endif

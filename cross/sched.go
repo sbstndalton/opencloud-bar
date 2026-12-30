@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -232,29 +233,42 @@ func (e *Engine) startRunLocked(manual bool, only map[string]bool) {
 func (e *Engine) skipFolders(folders []KeptFolder, reason string, live bool) {
 	e.mu.Lock()
 	var skipped []KeptFolder
-	l := e.live()
 	for _, f := range folders {
 		key := f.Key()
 		if s := e.status[key]; s != nil && s.State != StNeedsRepair && s.State != StBigDeletion && s.State != StSyncing {
 			skipped = append(skipped, f)
 		}
-		trig, changed := l.triggered[key]
-		if lf := l.folders[key]; live && changed && lf != nil && !e.isRunningLocked(key) {
-			delete(l.triggered, key)
-			now := l.now()
-			if !lf.pending {
-				lf.pending, lf.first = true, now
-			}
-			lf.local, lf.server = lf.local || trig == "local change", lf.server || trig == "server change"
-			lf.last, lf.lastLive = now, now
-			if s := e.status[key]; s != nil {
-				s.Pending = true
-			}
+		if live && !e.isRunningLocked(key) {
+			e.waitAgainLocked(key)
 		}
 	}
 	e.mu.Unlock()
 	for _, f := range skipped {
 		e.setState(f, StSkipped, reason)
+	}
+}
+
+// waitAgainLocked: a folder live sync (or keeping it) had started didn't sync after all. Its
+// change is noted again and tried after the usual gap; without live sync the next interval has it.
+func (e *Engine) waitAgainLocked(key string) {
+	l := e.live()
+	lf := l.folders[key]
+	if lf == nil {
+		if s := e.status[key]; s != nil {
+			s.Pending = false
+		}
+		return
+	}
+	trig := l.triggered[key]
+	delete(l.triggered, key)
+	now := l.now()
+	if !lf.pending {
+		lf.pending, lf.first = true, now
+	}
+	lf.local, lf.server = lf.local || trig != "server change", lf.server || trig == "server change"
+	lf.last, lf.lastLive = now, now
+	if s := e.status[key]; s != nil {
+		s.Pending = true
 	}
 }
 
@@ -421,18 +435,20 @@ func (e *Engine) runItem(f KeptFolder, it workItem, state string) {
 // runsIdle: the last run ended. Settings saved meanwhile are applied, then a waiting
 // exclusive action runs, else the folders queued meanwhile start.
 func (e *Engine) runsIdle() {
-	if reloadRetrying.Load() {
+	if reloadRetrying.Swap(false) { // first: settings saved from here on set it again
 		switch err := e.Reload(); {
 		case errors.Is(err, errSyncRunning): // not idle after all: the next end applies it
+			reloadRetrying.Store(true)
 		case err == nil:
-			reloadRetrying.Store(false) // applied: the waiting folders may start
 			e.logLine("settings applied after the sync finished")
 		default: // Reload keeps the error for the status; nothing syncs until it is fixed
-			reloadRetrying.Store(false)
 			e.logLine("couldn't apply saved settings: %v", err)
 		}
 	}
 	e.mu.Lock()
+	if strings.HasSuffix(e.message, takesEffectLater) && !reloadRetrying.Load() {
+		e.message = ""
+	}
 	if !e.idleLocked() {
 		e.mu.Unlock()
 		return

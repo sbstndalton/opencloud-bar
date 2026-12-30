@@ -493,18 +493,10 @@ func apiHandler(e *Engine, stop func(), tok string, ui *webUI) http.Handler {
 	mux.HandleFunc("POST /connect", func(w http.ResponseWriter, r *http.Request) { e.Connect(); reply(w, nil) })
 	mux.HandleFunc("POST /eject", func(w http.ResponseWriter, r *http.Request) { reply(w, e.Eject()) })
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) {
-		if !e.StopSync() {
-			reply(w, errors.New("nothing is syncing"))
-			return
-		}
-		reply(w, nil)
+		reply(w, stopNow(e))
 	})
 	mux.HandleFunc("POST /reload", func(w http.ResponseWriter, r *http.Request) {
-		err := e.Reload()
-		if errors.Is(err, errSyncRunning) { // the new settings (or sign-in) wait for it
-			e.reloadWhenIdle()
-			err = nil
-		}
+		_, err := e.reloadOrWait()
 		reply(w, err)
 	})
 	mux.HandleFunc("POST /keep", func(w http.ResponseWriter, r *http.Request) {

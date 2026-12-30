@@ -286,7 +286,7 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 			case <-syncNow.ClickedCh:
 				e.SyncNow()
 			case <-stopSync.ClickedCh:
-				e.StopSync()
+				pausing(func() { alertErr(stopNow(e)) })
 			case <-pauseHour.ClickedCh:
 				pausing(func() { alertErr(e.PauseUntil(time.Now().Add(time.Hour))) })
 			case <-pauseTomorrow.ClickedCh:
