@@ -512,13 +512,16 @@ function subfolderBox(f) {
   return box;
 }
 async function stopKeeping(f) {
-  let text = "Your changes are synced to OpenCloud first. Then the copy on this computer is moved to " + trashWhere() + ". The folder stays in OpenCloud.";
-  if (f.state === "failed" && (f.detail || "").includes("is empty or missing")) text = "The copy on this computer is missing or empty, so there is nothing to sync or move to the trash. OpenCloud Bar just stops keeping it here. The folder stays in OpenCloud.";
-  let unsynced = -1;
-  try { unsynced = (await get("unsynced?path=" + encodeURIComponent(f.path))).unsynced; } catch (e) { /* unknown */ }
+  const missing = f.state === "failed" && (f.detail || "").includes("is empty or missing");
+  const stuck = f.state === "needs-repair" || f.state === "large-deletion" || (f.state === "failed" && (f.detail || "").includes("missing or empty in OpenCloud"));
+  let text = stuck ? "It can't be synced first, so the copy on this computer stays where it is: " + f.local + ". OpenCloud Bar just stops keeping it here. The folder stays in OpenCloud."
+    : missing ? "The copy on this computer is missing or empty, so there is nothing to sync or move to the trash. OpenCloud Bar just stops keeping it here. The folder stays in OpenCloud."
+    : "Your changes are synced to OpenCloud first. Then the copy on this computer is moved to " + trashWhere() + ". The folder stays in OpenCloud.";
+  let unsynced = stuck || missing ? 0 : -1; // nothing moves then
+  if (unsynced) try { unsynced = (await get("unsynced?path=" + encodeURIComponent(f.path))).unsynced; } catch (e) { /* unknown */ }
   if (unsynced > 0) text += "\n\n" + unsynced + " file(s) in it are never synced (build folders, excluded items) and exist only here. They move with it.";
   else if (unsynced < 0) text += "\n\nCouldn't check whether it holds files that are never synced (build folders, excluded items). Any that do exist only here, and move with it.";
-  if ((f.extraFilters || []).some(l => /^- \/.+\/\*\*$/.test(l))) text += "\n\nSubfolders you unchecked are in OpenCloud as they were; their old copy on this computer goes with the folder.";
+  if (!stuck && !missing && (f.extraFilters || []).some(l => /^- \/.+\/\*\*$/.test(l))) text += "\n\nSubfolders you unchecked are in OpenCloud as they were; their old copy on this computer goes with the folder.";
   if (confirm("Stop keeping " + f.name + " here?\n\n" + text)) act(() => post("unkeep", { path: f.path }), waits("Started; see the status above"));
 }
 

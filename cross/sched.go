@@ -435,9 +435,9 @@ func (e *Engine) runItem(f KeptFolder, it workItem, state string) {
 // runsIdle: the last run ended. Settings saved meanwhile are applied, then a waiting
 // exclusive action runs, else the folders queued meanwhile start.
 func (e *Engine) runsIdle() {
-	if reloadRetrying.Swap(false) { // first: settings saved from here on set it again
+	for try := 0; try < 2 && reloadRetrying.Swap(false); try++ { // settings saved from here on set it again
 		switch err := e.Reload(); {
-		case errors.Is(err, errSyncRunning): // not idle after all: the next end applies it
+		case errors.Is(err, errSyncRunning): // not idle after all: the next end applies it (once more now, if that was just now)
 			reloadRetrying.Store(true)
 		case err == nil:
 			e.logLine("settings applied after the sync finished")

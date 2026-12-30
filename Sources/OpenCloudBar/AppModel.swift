@@ -1072,7 +1072,9 @@ final class AppModel: ObservableObject {
         // for listing drift or an approved deletion still uses the filters that made its
         // listings; the new ones apply on a later normal sync.
         if old != filterText, mode != .allowBigDeletion, mode != .driftRetry {
+            // (Not when an earlier change's merge was cut off: the history isn't the old set's.)
             let flushOld = old != nil && initialised && !first && mode == .normal
+                && !fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path)
             if flushOld {
                 // The excludes changed, so rclone will want a resync: a merge, which can't carry a
                 // deletion across and brings deleted files back from the other side. First finish
@@ -1191,8 +1193,9 @@ final class AppModel: ObservableObject {
 
     /// The one merge after the folder's filters changed (an upgrade changed the app's own
     /// filter line, or the user changed the excludes or subfolders): a normal backed-up merge,
-    /// tried once, not counted toward the daily automatic-merge limit. An emptied side is never
-    /// merged into.
+    /// not counted toward the daily automatic-merge limit. The marker stays until a merge finishes
+    /// (succeeded): after one that was cut off, a plain sync would take the excluded files for
+    /// deleted ones. An emptied side is never merged into.
     private func filtersUpgradeMerge(_ run: FolderRun) async -> Bool {
         let f = run.f
         if localMissingOrEmpty(run.local) {
@@ -1201,12 +1204,8 @@ final class AppModel: ObservableObject {
         if let why = await remoteProblem(run) {
             status[f.key]?.state = .failed(why); return false
         }
-        let marker = stateFile(f, ".filters-upgraded")
-        try? FileManager.default.removeItem(at: marker)   // once: if it fails, Repair as usual
         Log.line("\(f.path): the excludes changed; merging once, newer copy wins")
-        let (ok, outcome) = await merge(run, kind: "merge (excludes changed)")
-        if !ok, outcome == .interrupted { FileManager.default.createFile(atPath: marker.path, contents: nil) }
-        return ok
+        return await merge(run, kind: "merge (excludes changed)").ok
     }
 
     /// `bisync --resync --resync-mode newer`: for each file the newer copy wins and no file is
@@ -1260,7 +1259,7 @@ final class AppModel: ObservableObject {
                     "--partial-suffix", Partials.suffix] + run.cfg.bwLimitArgs + extra
         let fm = FileManager.default
         let unfinished = run.work.appendingPathComponent("running")
-        if fm.fileExists(atPath: unfinished.path) {   // the last run was ended, or the Mac went down
+        if fm.fileExists(atPath: unfinished.path) {   // the last run failed, was ended, or the Mac went down
             let local = run.local
             let n = await Task.detached { Partials.remove(in: local) }.value
             if n > 0 { Log.line("\(run.f.path): removed \(n) half-downloaded file(s) that a sync left when it was cut off") }
@@ -1274,12 +1273,11 @@ final class AppModel: ObservableObject {
         transferRun[run.f.key] = nil   // a block of this run still on its way is dropped
         if r.stopped, r.status != 0 {
             // Stopped by this app and gone: a lock it left would hold up the next sync for nothing.
-            for n in (try? fm.contentsOfDirectory(atPath: run.work.path)) ?? [] where n.hasSuffix(".lck") {
-                try? fm.removeItem(at: run.work.appendingPathComponent(n))
-            }
-        } else {
-            try? fm.removeItem(at: unfinished)
+            let locks = ((try? fm.contentsOfDirectory(atPath: run.work.path)) ?? []).filter { $0.hasSuffix(".lck") }
+            for n in locks { try? fm.removeItem(at: run.work.appendingPathComponent(n)) }
+            if !locks.isEmpty { Pending.restoreGoodListings(run.work) }   // killed, not stopped by itself
         }
+        if r.status == 0 { try? fm.removeItem(at: unfinished) }   // else rclone may have been ended before it could clean up
         let (wrote, over) = changes.localWrites()
         live.ownWrites(run.f.key, wrote, unknown: over || kind != "sync")   // live sync: the run's own writes
         if r.status == 0 {
@@ -1929,16 +1927,10 @@ final class AppModel: ObservableObject {
             return false
         }
         Log.line("\(f.path): parked after an excludes change; no deletions pending, merging")
+        fm.createFile(atPath: stateFile(f, ".filters-upgraded").path, contents: nil)   // if it is cut off, the next sync goes on
         try? fm.removeItem(at: stateFile(f, ".needs-repair"))
         try? fm.removeItem(at: stateFile(f, ".drift-parked"))
-        if await filtersUpgradeMerge(run) { return true }
-        if !fm.fileExists(atPath: stateFile(f, ".needs-repair").path), !fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path) {
-            // The merge failed and won't be tried again by itself: back to waiting for Repair,
-            // without checking again for this park.
-            markNeedsRepair(f, reason)
-            exclTried[f.key] = (try? fm.attributesOfItem(atPath: stateFile(f, ".needs-repair").path))?[.modificationDate] as? Date
-        }
-        return false
+        return await filtersUpgradeMerge(run)
     }
 
     /// Only while the folder is blocked for that reason, never when the server copy is missing.

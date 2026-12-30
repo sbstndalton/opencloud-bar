@@ -194,6 +194,18 @@ enum Pending {
         for p in [p1, p2] {
             guard let data = try? Data(contentsOf: p) else { continue }
             try? data.write(to: work.appendingPathComponent(p.lastPathComponent + "-old"), options: .atomic)
+            try? data.write(to: work.appendingPathComponent(p.lastPathComponent + "-good"), options: .atomic)   // ours: rclone never touches it
+        }
+    }
+
+    /// Puts the last good sync's listings back after rclone was killed: it may have been writing
+    /// them, and half a listing looks like files that appeared or went.
+    static func restoreGoodListings(_ work: URL) {
+        for n in (try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? [] where n.hasSuffix(".lst-good") {
+            guard let data = try? Data(contentsOf: work.appendingPathComponent(n)) else { continue }
+            let name = String(n.dropLast("-good".count))
+            try? data.write(to: work.appendingPathComponent(name + "-old"), options: .atomic)
+            try? data.write(to: work.appendingPathComponent(name), options: .atomic)
         }
     }
 

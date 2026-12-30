@@ -297,6 +297,20 @@ func keepGoodListings(work string) {
 	for _, p := range []string{p1, p2} {
 		if b, err := os.ReadFile(p); err == nil {
 			_ = writePrivateFile(p+"-old", b)
+			_ = writePrivateFile(p+"-good", b) // ours: rclone never touches it
+		}
+	}
+}
+
+// restoreGoodListings puts the last good sync's listings back after rclone was killed: it may
+// have been writing them, and half a listing looks like files that appeared or went.
+func restoreGoodListings(work string) {
+	good, _ := filepath.Glob(filepath.Join(work, "*.lst-good"))
+	for _, g := range good {
+		if b, err := os.ReadFile(g); err == nil {
+			p := strings.TrimSuffix(g, "-good")
+			_ = writePrivateFile(p+"-old", b)
+			_ = writePrivateFile(p, b)
 		}
 	}
 }
@@ -524,25 +538,10 @@ func (e *Engine) recoverExcludes(r folderRun, reason string) bool {
 		return false
 	}
 	e.logLine("%s: parked after an excludes change; no deletions pending, merging", f.Path)
+	_ = os.WriteFile(r.cfg.statePath(f, ".filters-upgraded"), nil, 0o600) // if it is cut off, the next sync goes on
 	_ = os.Remove(r.cfg.statePath(f, ".needs-repair"))
 	_ = os.Remove(r.cfg.statePath(f, ".drift-parked"))
-	if e.filtersUpgradeMerge(r) {
-		return true
-	}
-	if !exists(r.cfg.statePath(f, ".needs-repair")) && !exists(r.cfg.statePath(f, ".filters-upgraded")) {
-		// The merge failed and won't be tried again by itself: back to waiting for Repair,
-		// without checking again for this park.
-		e.markNeedsRepair(f, reason)
-		if st, err := os.Stat(r.cfg.statePath(f, ".needs-repair")); err == nil {
-			e.mu.Lock()
-			if e.exclTried == nil {
-				e.exclTried = map[string]time.Time{}
-			}
-			e.exclTried[f.Key()] = st.ModTime()
-			e.mu.Unlock()
-		}
-	}
-	return false
+	return e.filtersUpgradeMerge(r)
 }
 
 // takeRepairKeep: whether the Repair about to run keeps deletions (asked once).

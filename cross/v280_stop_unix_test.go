@@ -258,3 +258,45 @@ func TestPageShowsSettingsSavedDuringSync(t *testing.T) {
 		t.Errorf("%v %v", c["liveSync"], c["syncIntervalSeconds"])
 	}
 }
+
+// rclone killed while it wrote its listings: half a listing would make the next sync bring
+// deleted files back.
+func TestKilledWhileWritingListings(t *testing.T) {
+	e, f, local, remote := realRig(t)
+	manyFiles(t, local, 40, 10)
+	e.syncFolder(f, modeNormal)
+	_, p2, _ := findListings(e.cfg.workPath(f))
+	interruptChild = func(cmd *exec.Cmd) {
+		_ = cmd.Process.Kill()
+		b, _ := os.ReadFile(p2)
+		_ = os.WriteFile(p2, b[:len(b)/2], 0o600)
+	}
+	t.Cleanup(func() { interruptChild = interrupt })
+	manyFiles(t, filepath.Join(local, "new"), 40, 50000)
+	stopDuring(t, e, f, remote)
+	_ = os.Remove(filepath.Join(local, "f038.bin"))
+	_ = os.Remove(filepath.Join(remote, "f039.bin"))
+	_ = removePartials(remote) // a server keeps no half uploads
+	if !e.syncFolder(f, modeNormal) {
+		t.Errorf("%+v", state(e, f))
+	}
+	if a, b := filesIn(local), filesIn(remote); a != 78 || b != 78 {
+		t.Errorf("%d files here, %d in OpenCloud, want 78", a, b)
+	}
+}
+
+// A folder parked for changed excludes merges by itself; stopped in the middle, it goes on.
+func TestStoppedExcludesRecovery(t *testing.T) {
+	e, f, local, remote := realRig(t)
+	base := e.cfg.CommonFilters
+	e.cfg.CommonFilters = append(append([]string{}, base...), "- /big/**")
+	manyFiles(t, filepath.Join(local, "a"), 20, 100)
+	manyFiles(t, filepath.Join(local, "big"), 40, 50000)
+	e.syncFolder(f, modeNormal)
+	e.cfg.CommonFilters = base
+	e.markNeedsRepair(f, "the excludes changed, so the sync history must start over; choose Repair")
+	stopDuring(t, e, f, remote)
+	if !e.syncFolder(f, modeNormal) || filesIn(remote) != 60 {
+		t.Errorf("%+v, %d of 60 files", state(e, f), filesIn(remote))
+	}
+}

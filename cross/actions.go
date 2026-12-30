@@ -82,8 +82,12 @@ func signInWith(e *Engine, addr string) {
 		dialogAlert("Sign-in failed", sentence(err))
 		return
 	}
+	was := e.config().ServerURL
 	waits, err := e.reloadOrWait()
 	if waits {
+		if now, err := loadConfig(); err == nil && was != "" && now.ServerURL != was {
+			e.StopSync() // it would go on at the old server, with the new one's sign-in
+		}
 		e.setMessage("Signed in as " + user + takesEffectLater)
 		e.notify()
 		return

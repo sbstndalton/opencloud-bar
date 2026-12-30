@@ -1437,14 +1437,14 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 	}
 	e.mu.Unlock()
 	unfinished := filepath.Join(r.work, "running")
-	if exists(unfinished) { // the last run was ended, or the computer went down
+	if exists(unfinished) { // the last run failed, was ended, or the computer went down
 		if n := removePartials(r.local); n > 0 {
 			e.logLine("%s: removed %d half-downloaded file(s) that a sync left when it was cut off", r.f.Path, n)
 		}
 	}
 	_ = os.WriteFile(unfinished, nil, 0o600)
 	out, err := e.runCommand(r.cfg, syncHardTimeout, syncIdleTimeout, progress, sf, r.cfg.Rclone(), args...)
-	if !errors.Is(err, errStopped) && !errors.Is(err, context.DeadlineExceeded) {
+	if err == nil { // else rclone may have been ended before it could clean up
 		_ = os.Remove(unfinished)
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, errStopped) {
@@ -1455,6 +1455,9 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 		locks, _ := filepath.Glob(filepath.Join(r.work, "*.lck"))
 		for _, l := range locks {
 			_ = os.Remove(l)
+		}
+		if len(locks) > 0 { // killed, not stopped by itself
+			restoreGoodListings(r.work)
 		}
 	}
 	sf.Flush()
