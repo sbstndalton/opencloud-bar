@@ -128,13 +128,16 @@ final class LiveSync {
         }
         if !want.isEmpty, timer == nil {
             var n = 0
-            timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.tick()
                     n += 1
                     if n % 60 == 0 { self?.update() }   // folders that appeared (or came back)
                 }
             }
+            t.tolerance = 0.2   // lets macOS wake up for several timers at once
+            timer = t
+            AppModel.schedule(t)
         } else if want.isEmpty {
             timer?.invalidate()
             timer = nil
@@ -233,6 +236,22 @@ final class LiveSync {
         return trigger
     }
 
+    /// These folders were to sync and didn't start (the server check, Stop Current Sync): the
+    /// change stays noted and is tried again after the usual gap, not at the next safety check.
+    func notStarted(_ keys: [String]) {
+        let now = Date()
+        for key in keys {
+            let trigger = triggered.removeValue(forKey: key)   // nil: a new folder, or changed excludes
+            guard var lf = folders[key] else { model.setPending(key, false); continue }   // live sync is off: the timer has it
+            if !lf.pending { lf.pending = true; lf.first = now }
+            if trigger == "server change" { lf.server = true } else if trigger != nil { lf.local = true }
+            lf.last = now
+            lf.lastLive = now
+            folders[key] = lf
+            model.setPending(key, true)
+        }
+    }
+
     /// What a run wrote here (and the folders it is in); unknown: it can't be told (a merge).
     func ownWrites(_ key: String, _ paths: [String], unknown: Bool) {
         guard var lf = folders[key] else { return }
@@ -270,7 +289,7 @@ final class LiveSync {
         var known = false, loaded = false
         var nextAt = Date.distantPast
         var fails = 0
-        var busy = false, pending = false
+        var busy = false
         var syncing = false   // the app syncs it now (also before live sync knew the folder)
         var gen = 0
     }
@@ -292,7 +311,7 @@ final class LiveSync {
         for f in c.kept where remoteRunning < Self.remoteParallel {
             var r = remote[f.key] ?? Remote()
             defer { remote[f.key] = r }
-            guard !r.busy, !r.pending, !r.syncing, !remoteGone.contains(f.key), now >= r.nextAt,
+            guard !r.busy, !r.syncing, !remoteGone.contains(f.key), now >= r.nextAt,
                   folders[f.key]?.own != true else { continue }
             guard let url = SharesAPI.davURL(c, f, rel: "") else { r.nextAt = now.addingTimeInterval(Self.remoteMaxBackoff); continue }
             r.busy = true
@@ -386,7 +405,7 @@ final class LiveSync {
     nonisolated static func ignored(_ rel: String, _ names: [String] = ignoredNames) -> Bool {
         let base = (rel as NSString).lastPathComponent
         return rel == Backups.folderName || rel.hasPrefix(Backups.folderName + "/")
-            || base.hasSuffix(".partial") || base.contains(".~tmp~") || Changes.groups(Changes.reConflict, base) != nil
+            || base.hasSuffix(".partial") || base.hasSuffix(Partials.suffix) || base.contains(".~tmp~") || Changes.groups(Changes.reConflict, base) != nil
             || names.contains { fnmatch($0, base, 0) == 0 }
     }
 
@@ -487,6 +506,7 @@ final class FolderEventStream {
                 if f & kFSEventStreamEventFlagRootChanged != 0 { rootChanged = true; items.append((nil, ids[i])); continue }
                 if f & (kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped
                         | kFSEventStreamEventFlagKernelDropped) != 0 { items.append((nil, ids[i])); continue }
+                if FolderEventStream.metadataOnly(f) { continue }
                 if let r = box.relative(list[i]), !r.isEmpty { items.append((r, ids[i])) }
             }
             guard !items.isEmpty else { return }
@@ -504,6 +524,16 @@ final class FolderEventStream {
             FSEventStreamInvalidate(s)
             FSEventStreamRelease(s)
         }
+    }
+
+    /// Only tags, the owner or other attributes changed (Finder and Spotlight do that all the
+    /// time): nothing a sync would carry across. ItemInodeMetaMod can be a new modification time.
+    static func metadataOnly(_ flags: Int) -> Bool {
+        let meta = kFSEventStreamEventFlagItemFinderInfoMod | kFSEventStreamEventFlagItemChangeOwner | kFSEventStreamEventFlagItemXattrMod
+        let real = kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+            | kFSEventStreamEventFlagItemRenamed | kFSEventStreamEventFlagItemModified
+            | kFSEventStreamEventFlagItemInodeMetaMod
+        return flags & meta != 0 && flags & real == 0
     }
 
     private static func identity(_ path: String) -> (dev: dev_t, ino: ino_t)? {
@@ -536,20 +566,6 @@ final class FolderEventStream {
 
 /// The ETag request: no redirects (the token stays with the server), no cookies, no cache.
 enum RemoteETag {
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            completionHandler(nil)
-        }
-    }
-    private static let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.httpCookieStorage = nil
-        c.urlCache = nil
-        c.timeoutIntervalForRequest = 20
-        return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
-    }()
-
     /// The resource's ETag, or nil for any failure.
     static func fetch(_ url: URL, token: String) async -> String? {
         var req = URLRequest(url: url)
@@ -559,7 +575,7 @@ enum RemoteETag {
         req.setValue("application/xml", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.httpBody = Data(#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"#.utf8)
-        guard let (data, resp) = try? await session.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 207 else { return nil }
+        guard let (data, resp) = try? await DavHistory.session.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 207 else { return nil }
         let text = String(decoding: data.prefix(1 << 20), as: UTF8.self)
         guard let r = text.range(of: #"<([A-Za-z0-9]+:)?getetag>[^<]+</"#, options: .regularExpression) else { return nil }
         let tag = text[r]

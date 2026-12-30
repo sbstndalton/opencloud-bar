@@ -140,11 +140,7 @@ struct Config: Codable {
     var pausedUntil: String?
     /// When a timed pause ends (nil: it doesn't, or the value isn't a time).
     var pauseEnd: Date? {
-        guard let s = pausedUntil else { return nil }
-        let plain = ISO8601DateFormatter()
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return plain.date(from: s) ?? fractional.date(from: s)
+        pausedUntil.flatMap(ISOTime.date)
     }
     /// Look for a new release once a day.
     var checkForUpdates = true
@@ -162,14 +158,16 @@ struct Config: Codable {
     var liveOn: Bool { liveSync != false }
     /// Folders synced at once, 1–4; nil: 2.
     var syncParallel: Int?
-    var parallel: Int { min(max(syncParallel ?? 2, 1), 4) }
+    var parallel: Int { Config.capped(syncParallel, 4) ?? 2 }
+    /// At most `most`; nil (the default) for a missing value, 0 or less, as in the Go app.
+    static func capped(_ v: Int?, _ most: Int) -> Int? { v.flatMap { $0 > 0 ? min($0, most) : nil } }
     /// rclone --transfers for a kept folder's sync (files moved at once), 1–16; nil: 4.
     var transfers: Int?
-    var syncTransfers: Int { min(max(transfers ?? 4, 1), 16) }
+    var syncTransfers: Int { Config.capped(transfers, 16) ?? 4 }
     /// rclone --checkers for a kept folder's sync and listings (WebDAV listings at once), 1–32;
     /// nil: 12. More makes large folders' listings faster.
     var checkers: Int?
-    var syncCheckers: Int { min(max(checkers ?? 12, 1), 32) }
+    var syncCheckers: Int { Config.capped(checkers, 32) ?? 12 }
     var commonFilters: [String] = [
         "- *.tmp", "- .*.bundle.tmp", "- *~", "- .DS_Store", "- ._*", "- Thumbs.db",
         "- .sync_*.db", "- .sync_*.db-*", "- .OpenCloudSync.log", "- .owncloudsync.log",
@@ -241,9 +239,9 @@ struct Config: Codable {
         bwLimitUp = try c.decodeIfPresent(String.self, forKey: .bwLimitUp)?.trimmingCharacters(in: .whitespaces).uppercased()
         bwLimitDown = try c.decodeIfPresent(String.self, forKey: .bwLimitDown)?.trimmingCharacters(in: .whitespaces).uppercased()
         liveSync = (try? c.decodeIfPresent(Bool.self, forKey: .liveSync)) ?? nil   // nil: on (2.0)
-        syncParallel = (try? c.decodeIfPresent(Int.self, forKey: .syncParallel)).flatMap { $0 }.map { min(max($0, 1), 4) }
-        transfers = (try? c.decodeIfPresent(Int.self, forKey: .transfers)).flatMap { $0 }.map { min(max($0, 1), 16) }
-        checkers = (try? c.decodeIfPresent(Int.self, forKey: .checkers)).flatMap { $0 }.map { min(max($0, 1), 32) }
+        syncParallel = (try? c.decodeIfPresent(Int.self, forKey: .syncParallel)).flatMap { Config.capped($0, 4) }
+        transfers = (try? c.decodeIfPresent(Int.self, forKey: .transfers)).flatMap { Config.capped($0, 16) }
+        checkers = (try? c.decodeIfPresent(Int.self, forKey: .checkers)).flatMap { Config.capped($0, 32) }
     }
 
     /// Why a bandwidth limit isn't valid (nil if fine; empty is no limit).
@@ -393,8 +391,6 @@ struct Config: Codable {
     /// Not in ~/Library/Caches: files written to the drive wait here until uploaded,
     /// and macOS may purge Caches under disk pressure.
     var cacheURL: URL { Config.supportURL.appendingPathComponent("vfs-cache") }
-    /// rclone remote for the space root. Legacy: the named remote (credentials in rclone.conf).
-    /// OIDC: an on-the-fly webdav remote; the bearer token comes from the environment (AppModel).
     /// The kept folder's copy on this Mac: <localRoot>/<path>, or <localRoot>/<space name>/<path>.
     func localURL(_ f: KeptFolder) -> URL {
         guard let s = f.space else { return localRootURL.appendingPathComponent(f.path) }
@@ -422,6 +418,8 @@ struct Config: Codable {
         return "\(scheme)://\(h)" + (c.port.map { ":\($0)" } ?? "")
     }
 
+    /// rclone remote for the space root. Legacy: the named remote (credentials in rclone.conf).
+    /// OIDC: an on-the-fly webdav remote; the bearer token comes from the environment (AppModel).
     var remoteSpec: String {
         isOIDC ? ":webdav,vendor=\(vendor),url='\(baseURL)\(davPath)':" : "\(rcloneRemote),url='\(baseURL)\(davPath)':"
     }
@@ -430,7 +428,6 @@ struct Config: Codable {
     var serverIdentity: String {
         isOIDC ? "oidc|\(serverURL ?? "")|\(davPath)" : "\(sshHost)|\(serverPort)|\(rcloneRemote)|\(davPath)"
     }
-    /// Connection settings: changing any of these restarts the tunnel and drive.
     /// The rclone to run: rclonePath if set, else the copy inside the app bundle, else Homebrew's.
     var rclone: String {
         if !rclonePath.isEmpty { return (rclonePath as NSString).expandingTildeInPath }
@@ -441,6 +438,7 @@ struct Config: Codable {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/opt/homebrew/bin/rclone"
     }
 
+    /// Connection settings: changing any of these restarts the tunnel and drive.
     var connectionKey: String {
         "\(sshHost)|\(serverPort)|\(localPort)|\(rcloneRemote)|\(davPath)|\(mountPoint)|\(rclonePath)"
             + "|\(serverURL ?? "")|\(authMode)|\(tunnel)|\(webdavVendor ?? "")"
@@ -470,9 +468,10 @@ struct Config: Codable {
             let c = Config(); c.save(); return (c, nil)
         }
         do {
-            var c = try JSONDecoder().decode(Config.self, from: Data(contentsOf: fileURL))
+            let read = try JSONDecoder().decode(Config.self, from: Data(contentsOf: fileURL))
+            var c = read
             if let e = c.validationError() { return (Config(), "Settings problem: \(e)") }
-            if c.migrateDefaultFilters() { c.save() }
+            if c.migrateDefaultFilters() { try? c.write(base: read) }
             return (c, nil)
         } catch {
             return (Config(), "Couldn't read the settings file (\(error.localizedDescription)). Fix it, then choose Settings… ▸ General ▸ Reload Settings.")
@@ -490,83 +489,159 @@ struct Config: Codable {
     /// doesn't know about are kept. Without an sshHost the tunnel is off; with one, useTunnel
     /// stays as the user had it.
     static func applySetup(serverURL: String, username: String) throws {
-        var obj: [String: Any] = [:]
+        fileLock.lock(); defer { fileLock.unlock() }
+        var obj: [String: Any]
         if let data = try? Data(contentsOf: fileURL) {
-            guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 throw AuthError.message("Couldn't read the settings file")
             }
             obj = o
-        } else if let d = try? JSONEncoder().encode(Config()), let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
-            obj = o
+        } else {
+            obj = try Config().json()
         }
         obj["serverURL"] = serverURL
         obj["auth"] = "oidc"
         obj["davPath"] = davPath(for: username)
         if ((obj["sshHost"] as? String) ?? "").isEmpty { obj["useTunnel"] = false }
-        makePrivateDir(supportURL)
-        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        let tmp = fileURL.appendingPathExtension("tmp")
-        FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600])
-        _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
-        chmod(fileURL.path, 0o600)
+        try writeFile(obj)
     }
 
-    func save() { try? write() }
+    /// The settings as config.json's keys. Optional settings that aren't set have no key.
+    private func json() throws -> [String: Any] {
+        guard let o = try JSONSerialization.jsonObject(with: JSONEncoder().encode(self)) as? [String: Any] else {
+            throw AuthError.message("Couldn't encode the settings")
+        }
+        return o
+    }
 
-    /// Writes config.json. Keys this version doesn't know about (the Go app's extra settings,
-    /// for example `mountEnabled` or `kept[].localPath`) are kept as they are in the file.
-    func write() throws {
-        Config.makePrivateDir(Config.supportURL)
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        var data = try enc.encode(self)
-        let existing = try? Data(contentsOf: Config.fileURL)
+    func save() { try? write(base: Config()) }
+
+    /// One reader-and-writer of config.json at a time in this process: the browser sign-in
+    /// records itself (applySetup) while the app runs.
+    private static let fileLock = NSLock()
+
+    /// Saves the change from `base`, the settings this one was edited from. Only what differs is
+    /// written: a key changed by hand in the file since (or one this version doesn't know, like
+    /// the Go app's `mountEnabled` or `kept[].localPath`) stays as it is there. A missing file is
+    /// written whole.
+    func write(base: Config) throws {
+        Config.fileLock.lock(); defer { Config.fileLock.unlock() }
+        guard let existing = try? Data(contentsOf: Config.fileURL) else {
+            if FileManager.default.fileExists(atPath: Config.fileURL.path) { throw AuthError.message("The settings file can't be read.") }
+            try Config.writeFile(json())
+            return
+        }
         // Never replace a settings file that can't be read (a hand edit in progress, or damage).
-        if let existing, (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] == nil {
+        guard let old = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] else {
             throw AuthError.message("The settings file can't be read. Fix it, then choose Reload Settings.")
         }
-        // Nor one that doesn't load as settings (a bad hand edit): the kept list written here
-        // would replace the folders in it.
-        if let existing {
-            do {
-                if let e = try JSONDecoder().decode(Config.self, from: existing).validationError() {
-                    throw AuthError.message("The settings file has a problem (\(e)). Fix or remove it, then choose Reload Settings.")
-                }
-            } catch let e as AuthError { throw e } catch {
-                throw AuthError.message("The settings file can't be read (\(error.localizedDescription)). Fix or remove it, then choose Reload Settings.")
+        // Nor one that doesn't load as settings (a bad hand edit).
+        try Config.check(old)
+        let merged = Config.merge(file: old, base: try base.json(), new: try json())
+        try Config.check(merged)
+        try Config.writeFile(merged)
+    }
+
+    /// Throws if `obj` wouldn't load as settings.
+    private static func check(_ obj: [String: Any]) throws {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            if let e = try JSONDecoder().decode(Config.self, from: data).validationError() {
+                throw AuthError.message("The settings file has a problem (\(e)). Fix or remove it, then choose Reload Settings.")
+            }
+        } catch let e as AuthError { throw e } catch {
+            throw AuthError.message("The settings file can't be read (\(error.localizedDescription)). Fix or remove it, then choose Reload Settings.")
+        }
+    }
+
+    /// The file's keys with the change from `base` to `new` applied. The kept folders are merged
+    /// one by one: only an added, removed or edited folder changes in the file.
+    static func merge(file: [String: Any], base: [String: Any], new: [String: Any]) -> [String: Any] {
+        func text(_ v: Any?) -> Data? { try? JSONSerialization.data(withJSONObject: [v ?? NSNull()], options: .sortedKeys) }
+        func apply(_ file: [String: Any], _ base: [String: Any], _ new: [String: Any]) -> [String: Any] {
+            var out = file
+            for k in Set(base.keys).union(new.keys) where text(base[k]) != text(new[k]) { out[k] = new[k] }
+            return out
+        }
+        /// The same folder: its path in the same space.
+        func id(_ e: [String: Any]) -> String {
+            (((e["space"] as? [String: Any])?["id"] as? String) ?? "") + "\u{0}" + ((e["path"] as? String) ?? "")
+        }
+        func list(_ o: [String: Any]) -> [[String: Any]] { (o["kept"] as? [[String: Any]]) ?? [] }
+        var out = apply(file, base, new)
+        let was = Dictionary(list(base).map { (id($0), $0) }, uniquingKeysWith: { a, _ in a })
+        let now = Dictionary(list(new).map { (id($0), $0) }, uniquingKeysWith: { a, _ in a })
+        var kept: [[String: Any]] = []
+        for e in list(file) {
+            switch (was[id(e)], now[id(e)]) {
+            case (let b?, let n?): kept.append(apply(e, b, n))
+            case (_?, nil): break                                  // removed now
+            case (nil, let n?): kept.append(apply(e, [:], n))      // added in both
+            case (nil, nil): kept.append(e)                        // added by hand
             }
         }
-        if let existing,
-           let old = try? JSONSerialization.jsonObject(with: existing) as? [String: Any],
-           var new = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            var merged = old
-            // Optional settings this app owns are left out of the encoding when nil; drop them
-            // from the old file too, so clearing one actually removes it.
-            for k in ["serverURL", "auth", "useTunnel", "webdavVendor", "bwLimitUp", "bwLimitDown", "liveSync", "syncParallel", "transfers", "checkers", "pausedUntil"] { merged.removeValue(forKey: k) }
-            let oldKept = (old["kept"] as? [[String: Any]]) ?? []
-            if let newKept = new["kept"] as? [[String: Any]] {
-                new["kept"] = newKept.map { entry -> [String: Any] in
-                    // Same folder: same path in the same space (keys the Go app adds survive).
-                    func spaceID(_ e: [String: Any]) -> String { ((e["space"] as? [String: Any])?["id"] as? String) ?? "" }
-                    guard let path = entry["path"] as? String,
-                          var base = oldKept.first(where: { ($0["path"] as? String) == path && spaceID($0) == spaceID(entry) }) else { return entry }
-                    base.merge(entry) { _, n in n }
-                    return base
-                }
-            }
-            merged.merge(new) { _, n in n }
-            data = try JSONSerialization.data(withJSONObject: merged, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-        }
-        // A private temporary file, then one rename: never half written, never readable by others.
-        let tmp = Config.fileURL.appendingPathExtension("tmp-\(getpid())")
+        let there = Set(kept.map(id))
+        kept += list(new).filter { was[id($0)] == nil && !there.contains(id($0)) }
+        out["kept"] = kept
+        return out
+    }
+
+    /// A private temporary file, then one rename: never half written, never readable by others.
+    private static func writeFile(_ obj: [String: Any]) throws {
+        makePrivateDir(supportURL)
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let tmp = fileURL.appendingPathExtension("tmp-\(getpid())")
         try? FileManager.default.removeItem(at: tmp)
         guard FileManager.default.createFile(atPath: tmp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw AuthError.message("Couldn't write the settings file")
         }
-        guard rename(tmp.path, Config.fileURL.path) == 0 else {
+        guard rename(tmp.path, fileURL.path) == 0 else {
             try? FileManager.default.removeItem(at: tmp)
             throw AuthError.message("Couldn't replace the settings file (\(String(cString: strerror(errno))))")
         }
-        chmod(Config.fileURL.path, 0o600)   // it can name the server and the account
+        chmod(fileURL.path, 0o600)   // it can name the server and the account
     }
 }
+
+/// RFC 3339 times, with or without fractions of a second. One formatter of each kind: making
+/// them is slow, and they can be used from any thread.
+enum ISOTime {
+    nonisolated(unsafe) private static let plain = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    static func date(_ s: String) -> Date? { plain.date(from: s) ?? fractional.date(from: s) }
+    static func string(_ d: Date) -> String { plain.string(from: d) }
+}
+
+#if DEBUG
+extension Config {
+    /// DEBUG builds only (`--self-check` runs it and quits).
+    static func selfCheck() {
+        func folder(_ path: String, _ more: [String: Any] = [:]) -> [String: Any] { ["path": path, "stateName": path].merging(more) { _, n in n } }
+        // The app removes B, adds D, edits A's excludes and clears the upload limit. In the file,
+        // the interval was changed and C added by hand, and the Go app keeps keys of its own.
+        let base: [String: Any] = ["syncIntervalSeconds": 300, "paused": false, "bwLimitUp": "1M",
+                                   "kept": [folder("A", ["extraFilters": [String]()]), folder("B")]]
+        let new: [String: Any] = ["syncIntervalSeconds": 300, "paused": true,
+                                  "kept": [folder("A", ["extraFilters": ["- x"]]), folder("D")]]
+        let file: [String: Any] = ["syncIntervalSeconds": 900, "paused": false, "bwLimitUp": "1M", "mountEnabled": false,
+                                   "kept": [folder("A", ["extraFilters": [String](), "localPath": "/x"]), folder("B"), folder("C")]]
+        let m = merge(file: file, base: base, new: new)
+        let kept = m["kept"] as? [[String: Any]] ?? []
+        precondition(m["syncIntervalSeconds"] as? Int == 900 && m["paused"] as? Bool == true && m["bwLimitUp"] == nil && m["mountEnabled"] as? Bool == false,
+                     "Config self-check: keys \(m)")
+        precondition(kept.map { $0["path"] as? String } == ["A", "C", "D"] && kept[0]["localPath"] as? String == "/x"
+                     && kept[0]["extraFilters"] as? [String] == ["- x"], "Config self-check: folders \(kept)")
+        let zero = try? JSONDecoder().decode(Config.self, from: Data(#"{"transfers":0,"checkers":0,"syncParallel":0}"#.utf8))
+        precondition(zero?.syncTransfers == 4 && zero?.syncCheckers == 12 && zero?.parallel == 2, "Config self-check: 0 is the default")
+        precondition((try? Auth.normalizeServerURL("Https://cloud.example.com/")) == "https://cloud.example.com", "Config self-check: address")
+        precondition(LogReader.redact("Authorization: Bearer abcdefgh12345") == "Authorization: Bearer [hidden]"
+                     && LogReader.redact("a.txt: Copied (new)") == "a.txt: Copied (new)", "Config self-check: redact")
+        precondition(FolderEventStream.metadataOnly(0x8000 | 0x10000) && !FolderEventStream.metadataOnly(0x8000 | 0x1000)
+                     && !FolderEventStream.metadataOnly(0x100) && !FolderEventStream.metadataOnly(0x8000 | 0x400), "Config self-check: file events")
+    }
+}
+#endif

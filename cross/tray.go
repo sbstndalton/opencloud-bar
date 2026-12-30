@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/systray"
@@ -62,6 +63,7 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 	recentAll := recent.AddSubMenuItem("All Recent Changes…", "")
 	systray.AddSeparator()
 	syncNow := systray.AddMenuItem("Sync Now", "")
+	stopSync := systray.AddMenuItem("Stop Current Sync", "The next sync carries on from there")
 	pause := systray.AddMenuItem("Pause Syncing", "Stop syncing kept folders; the drive keeps working")
 	pauseHour := pause.AddSubMenuItem("For 1 Hour", "")
 	pauseTomorrow := pause.AddSubMenuItem("Until Tomorrow", "Until 08:00")
@@ -149,6 +151,7 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 			manage.SetTitle("Manage Folders…")
 		}
 		enable(keep, !needSignIn)
+		show(stopSync, st.Syncing)
 		enable(syncNow, !st.Syncing && !st.Paused && !needSignIn)
 		changes := e.RecentChanges(len(recentSlots))
 		lockShown()
@@ -160,7 +163,7 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 				continue
 			}
 			c := changes[i]
-			s.SetTitle(trayText(ChangeLabel(c), 70) + " · " + c.Time.Local().Format("15:04"))
+			s.SetTitle(shortText(ChangeLabel(c), 70) + " · " + c.Time.Local().Format("15:04"))
 			if c.Path == "" || c.Action == actDeletedHere || c.Action == actDeletedRemote {
 				s.Disable()
 			} else {
@@ -245,40 +248,55 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 	}
 
 	go func() {
+		<-ctx.Done() // quit from the command line or at sign-out, also while a dialog is open
+		quit()
+		systray.Quit()
+	}()
+
+	// What can show a dialog or take a while runs beside the menu, one of a kind at a time.
+	aside := func() func(func()) {
+		var on atomic.Bool
+		return func(f func()) {
+			if on.CompareAndSwap(false, true) {
+				go func() { defer on.Store(false); f() }()
+			}
+		}
+	}
+	drive, picker, pausing, quitting := aside(), aside(), aside(), aside()
+
+	go func() {
 		for {
 			select {
 			case <-ctx.Done():
-				quit()
-				systray.Quit()
 				return
 			case <-openDrive.ClickedCh:
-				if !e.Status().DriveMounted {
-					e.Connect()
-					time.Sleep(3 * time.Second)
-				}
-				openPath(e.mountTarget())
+				drive(func() { openDriveFolder(e) })
 			case <-toggleDrive.ClickedCh:
-				if e.Status().DriveMounted {
-					alertErr(e.Eject())
-				} else {
-					e.Connect()
-				}
+				drive(func() {
+					if e.Status().DriveMounted {
+						alertErr(e.Eject())
+					} else {
+						e.Connect()
+					}
+				})
 			case <-setup.ClickedCh:
 				go setUpAndSignIn(e) // minutes in the browser: don't block the menu
 			case <-keep.ClickedCh:
-				pickAndKeep(e)
+				picker(func() { pickAndKeep(e) })
 			case <-syncNow.ClickedCh:
 				e.SyncNow()
+			case <-stopSync.ClickedCh:
+				pausing(func() { alertErr(stopNow(e)) })
 			case <-pauseHour.ClickedCh:
-				alertErr(e.PauseUntil(time.Now().Add(time.Hour)))
+				pausing(func() { alertErr(e.PauseUntil(time.Now().Add(time.Hour))) })
 			case <-pauseTomorrow.ClickedCh:
-				alertErr(e.PauseUntil(nextMorning(time.Now())))
+				pausing(func() { alertErr(e.PauseUntil(nextMorning(time.Now()))) })
 			case <-pauseResume.ClickedCh:
-				alertErr(e.SetPaused(true))
+				pausing(func() { alertErr(e.SetPaused(true)) })
 			case <-resume.ClickedCh:
-				alertErr(e.SetPaused(false))
+				pausing(func() { alertErr(e.SetPaused(false)) })
 			case <-update.ClickedCh:
-				openRelease(e.Status().Update)
+				go openRelease(e.Status().Update)
 			case <-about.ClickedCh:
 				openSettings("about")
 			case <-checkUpdates.ClickedCh:
@@ -290,13 +308,14 @@ func trayReady(e *Engine, ctx context.Context, quit func()) {
 			case <-recentAll.ClickedCh:
 				openSettings("activity")
 			case <-quitItem.ClickedCh:
-				if !confirmUploads(e, "Quit Anyway") {
-					continue
-				}
-				summary.SetTitle("Finishing sync…")
-				quit()
-				systray.Quit()
-				return
+				quitting(func() {
+					if !confirmUploads(e, "Quit Anyway") {
+						return
+					}
+					summary.SetTitle("Finishing sync…")
+					quit()
+					systray.Quit()
+				})
 			}
 		}
 	}()
@@ -358,12 +377,3 @@ func trayIcon() []byte {
 
 // trayChangeSlots: how many recent changes the tray lists.
 const trayChangeSlots = 5
-
-// trayText shortens a menu title to about n characters.
-func trayText(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
-	}
-	return string(r[:n-1]) + "…"
-}

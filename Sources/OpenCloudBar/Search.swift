@@ -268,7 +268,7 @@ struct SearchView: View {
             }
             if let u = r.local {
                 Button("Show on This Computer") { NSWorkspace.shared.activateFileViewerSelecting([u]) }
-                    .accessibilityLabel("Show \(r.name) on this computer")
+                    .accessibilityLabel("Show \(r.name) on this Mac")
             }
         }
         .padding(.vertical, 2)

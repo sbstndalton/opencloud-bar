@@ -16,12 +16,34 @@ enum Shell {
         return env
     }
 
-    struct Result { let status: Int32; let output: String }
+    struct Result {
+        let status: Int32
+        let output: String
+        var stopped = false   // this app stopped it (AppModel.stopProcess)
+    }
+
+    /// Passes a pipe's data to `into` until its end, on a background thread. `group` is left
+    /// once everything was passed on, so what a tool wrote just before it exited isn't lost.
+    /// Call it only once the tool runs: the pipe of one that never started has no end.
+    static func read(_ pipe: Pipe, _ group: DispatchGroup, into: @escaping @Sendable (Data) -> Void) {
+        group.enter()
+        DispatchQueue.global().async {
+            let h = pipe.fileHandleForReading
+            while true {
+                let d = h.availableData
+                if d.isEmpty { break }
+                into(d)
+            }
+            try? h.close()
+            group.leave()
+        }
+    }
 
     /// Runs a tool to completion off the main thread and returns its exit status and output.
-    /// `timeout` kills the process if it runs too long (status is then 124).
-    static func run(_ exe: String, _ args: [String], timeout: TimeInterval? = nil,
-                    logTo log: URL? = nil) async -> Result {
+    /// `timeout` stops the process if it runs too long (status is then 124): SIGTERM, and
+    /// SIGKILL 5 s later. `outputOnly`: only its standard output, without what it says on
+    /// standard error (rclone's notices).
+    static func run(_ exe: String, _ args: [String], timeout: TimeInterval? = nil, outputOnly: Bool = false) async -> Result {
         await withCheckedContinuation { cont in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
@@ -29,27 +51,29 @@ enum Shell {
             p.environment = environment()
             let pipe = Pipe()
             p.standardOutput = pipe
-            p.standardError = pipe
+            p.standardError = outputOnly ? FileHandle.nullDevice : pipe
             let buffer = OutputBuffer()
-            pipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if !d.isEmpty { buffer.append(d) }
-            }
             let timedOut = Flag()
-            p.terminationHandler = { proc in
-                pipe.fileHandleForReading.readabilityHandler = nil
-                buffer.append(pipe.fileHandleForReading.readDataToEndOfFile())
-                let text = buffer.string
-                if let log { Log.append(text, to: log) }
-                cont.resume(returning: Result(status: timedOut.value ? 124 : proc.terminationStatus, output: text))
-            }
+            let all = DispatchGroup()   // the tool's exit and the end of its output
+            all.enter()
+            p.terminationHandler = { _ in all.leave() }
             do { try p.run() } catch {
+                all.leave()
                 cont.resume(returning: Result(status: -1, output: "\(error)"))
                 return
             }
+            read(pipe, all) { buffer.append($0) }
+            all.notify(queue: .global()) {
+                cont.resume(returning: Result(status: timedOut.value ? 124 : p.terminationStatus, output: buffer.string))
+            }
             if let timeout {
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                    if p.isRunning { timedOut.set(); p.terminate() }
+                    guard p.isRunning else { return }
+                    timedOut.set()
+                    p.terminate()
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+                        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+                    }
                 }
             }
         }
@@ -63,11 +87,7 @@ enum Shell {
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
         p.environment = environment().merging(extraEnv) { _, new in new }
-        if !FileManager.default.fileExists(atPath: log.path) {
-            FileManager.default.createFile(atPath: log.path, contents: nil)
-        }
-        let h = try FileHandle(forWritingTo: log)
-        h.seekToEndOfFile()
+        let h = try Log.appending(to: log)
         p.standardOutput = h
         p.standardError = h
         p.terminationHandler = { proc in
@@ -79,7 +99,6 @@ enum Shell {
         return p
     }
 
-    /// True if something is listening on 127.0.0.1:port.
     /// A free TCP port on 127.0.0.1 (the system picks one; it is closed again right away).
     static func freePort() -> Int? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -101,6 +120,7 @@ enum Shell {
         return Int(UInt16(bigEndian: addr.sin_port))
     }
 
+    /// True if something is listening on 127.0.0.1:port.
     static func portOpen(_ port: Int) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
@@ -124,7 +144,7 @@ enum Shell {
     /// nfsmount before 2.0.1), never another disk mounted at that path.
     static func isDriveMount(_ url: URL) -> Bool {
         guard let s = mountSource(url) else { return false }
-        return s.hasPrefix("opencloud.localhost:") || s.hasPrefix("localhost:")
+        return s.hasPrefix("opencloud.localhost:") || s == "localhost:/"
     }
 
     /// What is mounted at `url` (e.g. "opencloud.localhost:/", "/dev/disk4s1"), nil if nothing.
@@ -170,11 +190,14 @@ final class OutputBuffer: @unchecked Sendable {
         }
         guard !rest.isEmpty else { return }
         tail.append(rest)
-        if tail.count > tailMax { tail = Data(tail.suffix(tailMax)); dropped = true }
+        // Trimmed now and then, not on every line.
+        if tail.count > 2 * tailMax { tail = Data(tail.suffix(tailMax)); dropped = true }
     }
     var string: String {
         lock.lock(); defer { lock.unlock() }
-        return String(decoding: data, as: UTF8.self) + (dropped ? "\n[…]\n" : "") + String(decoding: tail, as: UTF8.self)
+        let cut = dropped || (headMax != nil && tail.count > tailMax)
+        return String(decoding: data, as: UTF8.self) + (cut ? "\n[…]\n" : "")
+            + String(decoding: cut ? tail.suffix(tailMax) : tail, as: UTF8.self)
     }
 }
 
@@ -259,6 +282,28 @@ enum Log {
         let u = url(name)
         lock.lock(); defer { lock.unlock() }
         appendLocked("\(stamper.string(from: Date())) \(text)\n", to: u)
+    }
+
+    /// A handle for a tool that writes its log itself (the drive's rclone). It appends whatever
+    /// happens to the file, so the log can be emptied while the tool runs.
+    static func appending(to url: URL) throws -> FileHandle {
+        lock.lock(); defer { lock.unlock() }
+        rotate(url)
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw AuthError.message("couldn't open \(url.path)") }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    /// Keeps a log that a running tool holds open under ~5 MB: its text is copied to .1 and the
+    /// file is emptied in place.
+    static func trimOpen(_ url: URL) {
+        lock.lock(); defer { lock.unlock() }
+        let fm = FileManager.default
+        guard let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? Int, size > 5_000_000 else { return }
+        let old = url.appendingPathExtension("1")
+        try? fm.removeItem(at: old)
+        guard (try? fm.copyItem(at: url, to: old)) != nil else { return }
+        truncate(url.path, 0)
     }
 
     /// Keep logs under ~5 MB by moving a full log to .1.

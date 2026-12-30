@@ -43,25 +43,50 @@ enum Pending {
 
     // "<flags> <size> <hash> <id> <modtime> <quoted name>", as rclone writes it.
     private static let lineRE = try! NSRegularExpression(pattern: #"^(\S)\s+(-?\d+) (\S+) (\S+) (\S+) (".*")$"#)
-    private static let timeRE = try! NSRegularExpression(pattern: #"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)$"#)
 
-    /// rclone's listing times ("…T14:37:47.608870658+0000") and lsjson's (RFC 3339).
+    /// rclone's listing times ("…T14:37:47.608870658+0000") and lsjson's (RFC 3339). Read by
+    /// hand: a listing has one per file, and a DateFormatter takes far longer than the rest.
     static func parseTime(_ s: String) -> Date? {
-        let ns = s as NSString
-        guard let m = timeRE.firstMatch(in: s, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        let base = ns.substring(with: m.range(at: 1))
-        var zone = ns.substring(with: m.range(at: 3))
-        if zone == "Z" { zone = "+0000" }
-        zone = zone.replacingOccurrences(of: ":", with: "")
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ssZ"
-        guard var d = f.date(from: base + zone) else { return nil }
-        if m.range(at: 2).location != NSNotFound {
-            let frac = ns.substring(with: m.range(at: 2))
-            d += (Double("0." + frac) ?? 0)
+        let b = Array(s.utf8)
+        /// The `n` digits at `i`.
+        func num(_ i: Int, _ n: Int) -> Int? {
+            guard i + n <= b.count else { return nil }
+            var v = 0
+            for c in b[i..<i + n] {
+                guard c >= 48, c <= 57 else { return nil }
+                v = v * 10 + Int(c - 48)
+            }
+            return v
         }
-        return d
+        func at(_ i: Int, _ c: Unicode.Scalar) -> Bool { i < b.count && b[i] == UInt8(ascii: c) }
+        guard let y = num(0, 4), at(4, "-"), let mo = num(5, 2), at(7, "-"), let d = num(8, 2), at(10, "T"),
+              let h = num(11, 2), at(13, ":"), let mi = num(14, 2), at(16, ":"), let sec = num(17, 2),
+              (1...12).contains(mo), (1...31).contains(d), h < 24, mi < 60, sec < 61 else { return nil }
+        var i = 19
+        var frac = 0.0
+        if at(i, ".") {
+            i += 1
+            var unit = 0.1
+            let from = i
+            while let v = num(i, 1) { frac += Double(v) * unit; unit /= 10; i += 1 }
+            if i == from { return nil }
+        }
+        var zone = 0
+        if at(i, "Z") { i += 1 } else {
+            guard at(i, "+") || at(i, "-") else { return nil }
+            let sign = at(i, "-") ? -1 : 1
+            guard let zh = num(i + 1, 2) else { return nil }
+            i += at(i + 3, ":") ? 4 : 3
+            guard let zm = num(i, 2) else { return nil }
+            i += 2
+            zone = sign * (zh * 3600 + zm * 60)
+        }
+        guard i == b.count else { return nil }
+        // Days since 1970-01-01 (the usual count with March as the first month).
+        let yy = mo <= 2 ? y - 1 : y
+        let doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let days = 365 * yy + yy / 4 - yy / 100 + yy / 400 + doy - 719_468
+        return Date(timeIntervalSince1970: Double(days * 86400 + h * 3600 + mi * 60 + sec - zone) + frac)
     }
 
     /// Undoes Go's %q (strconv.Quote): the escapes it writes.
@@ -138,6 +163,78 @@ enum Pending {
             if best == nil || t > best!.2 { best = (p1, p2, t) }
         }
         return best.map { ($0.0, $0.1) }
+    }
+
+    /// The file in the work folder that says which local folder the sync history is about.
+    static let localPathFile = "local.txt"
+
+    /// Why the folder's listings can't be compared with both sides now (nil if they can): they
+    /// are from another server or account, or another local folder. Everything missing there
+    /// would then look deleted, and keeping it deleted would move the user's files away.
+    static func historyProblem(work: URL, identity: String, local: URL) -> String? {
+        func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: work.appendingPathComponent(name).path) }
+        if (try? String(contentsOf: work.appendingPathComponent("server.txt"), encoding: .utf8)) != identity {
+            return "the sync history is from another server or account"
+        }
+        if let was = try? String(contentsOf: work.appendingPathComponent(localPathFile), encoding: .utf8), was != local.path {
+            return "the sync history is from another folder on this Mac"
+        }
+        if exists(localPathFile), !exists(emptyFile), listingsEmpty(work) {
+            return "the sync history was lost"   // deletions can't be told from it
+        }
+        return nil   // no local.txt: from before 2.8
+    }
+
+    /// Copies the listings of a good sync over the older ones that rclone's --recover goes back to
+    /// after a run that was cut off. rclone itself keeps none after a merge, and otherwise the ones
+    /// from a sync earlier: files deleted or excluded since would then look different from what
+    /// they are.
+    static func keepGoodListings(_ work: URL) {
+        guard let (p1, p2) = findListings(work) else { return }
+        for p in [p1, p2] {
+            guard let data = try? Data(contentsOf: p) else { continue }
+            try? data.write(to: work.appendingPathComponent(p.lastPathComponent + "-old"), options: .atomic)
+            try? data.write(to: work.appendingPathComponent(p.lastPathComponent + "-good"), options: .atomic)   // ours: rclone never touches it
+        }
+    }
+
+    /// Puts the last good sync's listings back after rclone was killed: it may have been writing
+    /// them, and half a listing looks like files that appeared or went.
+    static func restoreGoodListings(_ work: URL) {
+        for n in (try? FileManager.default.contentsOfDirectory(atPath: work.path)) ?? [] where n.hasSuffix(".lst-good") {
+            guard let data = try? Data(contentsOf: work.appendingPathComponent(n)) else { continue }
+            let name = String(n.dropLast("-good".count))
+            try? data.write(to: work.appendingPathComponent(name + "-old"), options: .atomic)
+            try? data.write(to: work.appendingPathComponent(name), options: .atomic)
+        }
+    }
+
+    /// In the work folder after a sync that ended with nothing on either side.
+    private static let emptyFile = "empty"
+
+    /// After each good sync: notes whether the folder is empty.
+    static func noteEmpty(_ work: URL) {
+        let u = work.appendingPathComponent(emptyFile)
+        if listingsEmpty(work) { FileManager.default.createFile(atPath: u.path, contents: nil) } else { try? FileManager.default.removeItem(at: u) }
+    }
+
+    /// The folder was empty on both sides at its last good sync. The note says so, not the
+    /// listings: after a sync that was cut off, rclone goes back to older ones, and those can be
+    /// from before the folder held anything. (Before 2.8 there is no note, and no local.txt.)
+    static func emptyHistory(_ work: URL) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: work.appendingPathComponent(localPathFile).path) else { return listingsEmpty(work) }
+        return fm.fileExists(atPath: work.appendingPathComponent(emptyFile).path)
+    }
+
+    /// The folder's last listings are there and hold nothing, on either side.
+    private static func listingsEmpty(_ work: URL) -> Bool {
+        guard let (p1, p2) = findListings(work) else { return false }
+        return [p1, p2].allSatisfy { p in
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: p.path))?[.size] as? Int, size <= 1024,   // one header line
+                  let text = try? String(contentsOf: p, encoding: .utf8) else { return false }
+            return (try? parseListing(text))?.isEmpty == true
+        }
     }
 
     /// Unchanged since the listing: size, and the time to the second (WebDAV keeps seconds).
@@ -355,6 +452,11 @@ extension Pending {
         precondition(m["ünï/ça va.txt"]!.mod == parseTime("2026-12-01T19:37:47Z")!, "Pending self-check: zone")
         precondition(abs(m["x.txt"]!.mod.timeIntervalSince(parseTime("2026-12-01T14:37:47.608870658Z")!)) < 0.001
                      && parseTime("2026-12-01T09:37:47.6-05:00") != nil, "Pending self-check: times")
+        precondition(parseTime("1970-01-01T00:00:00Z") == Date(timeIntervalSince1970: 0)
+                     && parseTime("2024-02-29T23:59:59+0530") == Date(timeIntervalSince1970: 1_709_231_399)
+                     && parseTime("2000-03-01T00:00:00Z") == Date(timeIntervalSince1970: 951_868_800), "Pending self-check: calendar")
+        precondition(["", "2026-12-01", "2026-13-01T00:00:00Z", "2026-12-01T14:37:47", "2026-12-01T14:37:47.Z",
+                      "2026-12-01T14:37:47Zx", "2026-12-01T14:37:47+05"].allSatisfy { parseTime($0) == nil }, "Pending self-check: bad times")
         precondition((try? parseListing("- garbage\n")) == nil, "Pending self-check: bad line")
         precondition(unquote(#""a\tb\\c\x41\u00e9\U0001F600\101""#) == "a\tb\\cAé😀A" && unquote(#""bad"x""#) == nil, "Pending self-check: unquote")
 
@@ -386,6 +488,33 @@ extension Pending {
         precondition((try? parseLsjson(js))?["a b"]?.size == 3, "Pending self-check: lsjson")
         precondition(isExcludesReason("the excludes changed, so the sync history must start over; choose Repair")
                      && !isExcludesReason("sync history is out of date"), "Pending self-check: reason")
+
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("ocb-check-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: work) }
+        try! fm.createDirectory(at: work, withIntermediateDirectories: true)
+        func put(_ name: String, _ text: String) { try! text.write(to: work.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+        let here = URL(fileURLWithPath: "/Users/sam/OpenCloud/Docs")
+        precondition(historyProblem(work: work, identity: "a", local: here) != nil, "Pending self-check: no server.txt")
+        put("server.txt", "a")
+        precondition(historyProblem(work: work, identity: "a", local: here) == nil, "Pending self-check: before 2.8")
+        precondition(historyProblem(work: work, identity: "b", local: here) != nil, "Pending self-check: other server")
+        put(localPathFile, "/Volumes/Old/Docs")
+        precondition(historyProblem(work: work, identity: "a", local: here) != nil, "Pending self-check: other folder")
+        put(localPathFile, here.path)
+        precondition(historyProblem(work: work, identity: "a", local: here) == nil, "Pending self-check: same folder")
+        precondition(!emptyHistory(work), "Pending self-check: no history")
+        try? fm.removeItem(at: work.appendingPathComponent(localPathFile))
+        put("x.path1.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")
+        put("x.path2.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")
+        precondition(emptyHistory(work), "Pending self-check: empty history")
+        put("x.path2.lst", "- 3 - - 2026-12-01T14:37:47.608870658+0000 \"x.txt\"\n")
+        precondition(!emptyHistory(work), "Pending self-check: one side has a file")
+        noteEmpty(work); put(localPathFile, here.path)
+        put("x.path2.lst", "# bisync listing v1 from 2026-12-01T14:37:47.667514000+0000\n")   // rclone went back to an old one
+        precondition(!emptyHistory(work) && historyProblem(work: work, identity: "a", local: here) != nil, "Pending self-check: only the note counts")
+        noteEmpty(work)
+        precondition(emptyHistory(work), "Pending self-check: noted as empty")
     }
 }
 #endif

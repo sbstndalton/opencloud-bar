@@ -2,15 +2,40 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 )
 
 // Actions shared by the tray menu and the settings page. Nothing here needs the systray library.
 
-var signingIn atomic.Bool
+// The browser sign-in that waits now; a new one replaces it (its tab may have been closed).
+var (
+	signInMu     sync.Mutex
+	signInCancel context.CancelFunc
+	signInN      int
+)
+
+// beginSignIn cancels the attempt that waits, if any. current says whether this attempt is
+// still the newest.
+func beginSignIn() (ctx context.Context, current func() bool, end func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout+time.Minute)
+	signInMu.Lock()
+	defer signInMu.Unlock()
+	if signInCancel != nil {
+		signInCancel()
+	}
+	signInCancel = cancel
+	signInN++
+	n := signInN
+	return ctx, func() bool {
+		signInMu.Lock()
+		defer signInMu.Unlock()
+		return n == signInN
+	}, cancel
+}
 
 // setUpAndSignIn asks for the server address, signs in with the browser, then offers to keep a folder.
 func setUpAndSignIn(e *Engine) {
@@ -43,22 +68,31 @@ func noDialogs(e *Engine, section, how string) {
 
 // signInWith signs in to addr with the browser, then offers to keep a folder.
 func signInWith(e *Engine, addr string) {
-	if !signingIn.CompareAndSwap(false, true) {
-		return
-	}
-	defer signingIn.Store(false)
+	ctx, current, end := beginSignIn()
+	defer end()
 	e.setMessage("Waiting for you to sign in in the browser…")
 	e.notify()
-	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout+time.Minute)
-	defer cancel()
 	user, err := signIn(ctx, addr, nil)
+	if err != nil && !current() {
+		return // Sign In was chosen again; that attempt goes on
+	}
 	e.setMessage("")
 	if err != nil {
 		e.notify()
-		dialogAlert("Sign-in failed", err.Error())
+		dialogAlert("Sign-in failed", sentence(err))
 		return
 	}
-	if err := e.Reload(); err != nil {
+	was := e.config().ServerURL
+	waits, err := e.reloadOrWait()
+	if waits {
+		if now, err := loadConfig(); err == nil && was != "" && now.ServerURL != was {
+			e.StopSync() // it would go on at the old server, with the new one's sign-in
+		}
+		e.setMessage("Signed in as " + user + takesEffectLater)
+		e.notify()
+		return
+	}
+	if err != nil {
 		dialogAlert("OpenCloud Bar", "Signed in as "+user+", but the new settings couldn't be applied yet: "+err.Error())
 		return
 	}
@@ -75,6 +109,22 @@ func signInWith(e *Engine, addr string) {
 		time.Sleep(time.Second)
 	}
 	pickAndKeep(e)
+}
+
+// openDriveFolder opens the drive in the file manager, connecting it first if needed. Never the
+// empty folder it is mounted on: a file saved there would go nowhere.
+func openDriveFolder(e *Engine) {
+	if !e.Status().DriveMounted {
+		e.Connect()
+		for i := 0; i < 80 && !e.Status().DriveMounted; i++ {
+			time.Sleep(250 * time.Millisecond)
+		}
+		if !e.Status().DriveMounted {
+			dialogAlert("The OpenCloud drive isn't connected yet", "It keeps trying to connect. The menu says why it can't, or shows Eject Drive when it is ready.")
+			return
+		}
+	}
+	openPath(e.mountTarget())
 }
 
 func pickAndKeep(e *Engine) {
@@ -103,7 +153,7 @@ func pickAndKeep(e *Engine) {
 
 func alertErr(err error) {
 	if err != nil {
-		dialogAlert("OpenCloud Bar", err.Error())
+		dialogAlert("OpenCloud Bar", sentence(err))
 	}
 }
 
@@ -190,6 +240,8 @@ func checkUpdatesNow(e *Engine) {
 	defer cancel()
 	u := e.CheckForUpdates(ctx)
 	switch {
+	case u.Checking: // the daily check runs right now
+		dialogAlert("Checking for updates", "A check is running already. If there is a newer version, the menu shows it in a moment.")
 	case u.Error != "":
 		dialogAlert("Couldn't check for updates", u.Error)
 	case u.Available:
@@ -211,4 +263,12 @@ func openRelease(u UpdateState) {
 	if err := openURL(link); err != nil {
 		dialogAlert("OpenCloud Bar", "Open this page in your browser: "+link)
 	}
+}
+
+// stopNow is Stop Current Sync from the page or the command line.
+func stopNow(e *Engine) error {
+	if !e.StopSync() {
+		return errors.New("nothing is syncing right now")
+	}
+	return nil
 }

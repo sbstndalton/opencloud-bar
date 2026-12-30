@@ -334,9 +334,11 @@ struct FoldersPage: View {
                              label: "Excludes for \(f.displayName)",
                              disabledReason: model.folderBusy(f) ? "Wait for this folder's sync to finish to change its excludes." : nil,
                              restoreDefaults: nil) { lines in
-                    guard model.confirm("Change the excludes for “\(f.displayName)”?",
-                                        AppModel.filtersChangeText("“\(f.displayName)”"),
-                                        button: "Change Excludes") else { return nil }
+                    guard await model.dialog({
+                        model.confirm("Change the excludes for “\(f.displayName)”?",
+                                      AppModel.filtersChangeText("“\(f.displayName)”"),
+                                      button: "Change Excludes")
+                    }) else { return nil }
                     return await model.updateConfig { c in
                         if let i = c.kept.firstIndex(where: { $0.key == f.key }) { c.kept[i].extraFilters = lines }
                     }

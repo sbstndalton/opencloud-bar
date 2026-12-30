@@ -119,7 +119,7 @@ func TestQueuedRunUsesSettingsSavedDuringSync(t *testing.T) {
 	if e.Reload() == nil {
 		t.Fatal("reload during a sync")
 	}
-	e.reloadWhenIdle()
+	_, _ = e.reloadOrWait()
 	_ = os.Remove(hold)
 	waitFor(t, func() bool {
 		e.mu.Lock()

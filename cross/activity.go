@@ -146,7 +146,8 @@ func (s *statsFilter) line(b []byte) {
 		s.inStats = true
 		return
 	}
-	if strings.TrimSpace(text) != "" {
+	// bisync renews its lock on a timer, also while a transfer is stuck.
+	if strings.TrimSpace(text) != "" && !strings.Contains(text, "INFO  : lock file renewed for ") {
 		s.signalProgress()
 	}
 	if s.onLine != nil {
@@ -235,8 +236,8 @@ func (h *headTail) Write(p []byte) (int, error) {
 	}
 	if len(p) > 0 {
 		h.tail = append(h.tail, p...)
-		if over := len(h.tail) - tailMax; over > 0 {
-			h.tail = append(h.tail[:0:0], h.tail[over:]...)
+		if len(h.tail) > 2*tailMax { // trimmed now and then, not on every line
+			h.tail = append(h.tail[:0], h.tail[len(h.tail)-tailMax:]...)
 			h.dropped = true
 		}
 	}
@@ -246,10 +247,14 @@ func (h *headTail) Write(p []byte) (int, error) {
 func (h *headTail) String() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.dropped {
-		return string(h.head) + "\n[…]\n" + string(h.tail)
+	tail, dropped := h.tail, h.dropped
+	if over := len(tail) - tailMax; over > 0 {
+		tail, dropped = tail[over:], true
 	}
-	return string(h.head) + string(h.tail)
+	if dropped {
+		return string(h.head) + "\n[…]\n" + string(tail)
+	}
+	return string(h.head) + string(tail)
 }
 
 // rotatingLog appends to a log file and starts a new one (the old becomes .1) when it passes

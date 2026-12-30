@@ -266,8 +266,98 @@ func lastLine(s string) string {
 	return s
 }
 
+// localPathFile, in the work folder, says which local folder the sync history is about.
+const localPathFile = "local.txt"
+
+// historyProblem says why the folder's listings can't be compared with both sides now: they are
+// from another server or account, or another local folder. Everything missing there would then
+// look deleted, and keeping it deleted would move the user's files away.
+func historyProblem(r folderRun) error {
+	if b, err := os.ReadFile(r.serverFile); err != nil || string(b) != r.cfg.ServerIdentityFor(r.f) {
+		return errors.New("the sync history is from another server or account")
+	}
+	if b, err := os.ReadFile(filepath.Join(r.work, localPathFile)); err == nil && string(b) != r.local {
+		return errors.New("the sync history is from another folder on this computer")
+	}
+	if emptyListings(r.work) && !exists(filepath.Join(r.work, emptyNote)) {
+		return errors.New("the sync history was lost") // deletions can't be told from it
+	}
+	return nil // no local.txt: from before 2.8
+}
+
+// keepGoodListings copies the listings of a good sync over the older ones that rclone's --recover
+// goes back to after a run that was cut off. rclone itself keeps none after a merge, and else the
+// ones from a sync earlier: files deleted or excluded since would then look different from what
+// they are.
+func keepGoodListings(work string) {
+	p1, p2, ok := findListings(work)
+	if !ok {
+		return
+	}
+	for _, p := range []string{p1, p2} {
+		if b, err := os.ReadFile(p); err == nil {
+			_ = writePrivateFile(p+"-old", b)
+			_ = writePrivateFile(p+"-good", b) // ours: rclone never touches it
+		}
+	}
+}
+
+// restoreGoodListings puts the last good sync's listings back after rclone was killed: it may
+// have been writing them, and half a listing looks like files that appeared or went.
+func restoreGoodListings(work string) {
+	good, _ := filepath.Glob(filepath.Join(work, "*.lst-good"))
+	for _, g := range good {
+		if b, err := os.ReadFile(g); err == nil {
+			p := strings.TrimSuffix(g, "-good")
+			_ = writePrivateFile(p+"-old", b)
+			_ = writePrivateFile(p, b)
+		}
+	}
+}
+
+// emptyNote is the file in the work folder that says the folder was empty on both sides at its
+// last good sync.
+const emptyNote = "empty"
+
+// emptyHistory: the folder's last good sync found nothing on either side. The listings alone
+// don't tell: after a run that was cut off, rclone goes back to an older one, which can be empty.
+func emptyHistory(work string) bool {
+	if exists(filepath.Join(work, localPathFile)) { // synced by 2.8 or later
+		return exists(filepath.Join(work, emptyNote))
+	}
+	return emptyListings(work)
+}
+
+// noteEmpty records after a good sync whether both sides hold nothing.
+func noteEmpty(work string) {
+	if p := filepath.Join(work, emptyNote); emptyListings(work) {
+		_ = os.WriteFile(p, nil, 0o600)
+	} else {
+		_ = os.Remove(p)
+	}
+}
+
+// emptyListings: the folder's last listings are there and hold nothing, on either side.
+func emptyListings(work string) bool {
+	p1, p2, ok := findListings(work)
+	for _, p := range []string{p1, p2} {
+		if !ok {
+			return false
+		}
+		if st, err := os.Stat(p); err != nil || st.Size() > 1<<10 { // one header line
+			return false
+		}
+		l, err := readListingFile(p)
+		ok = err == nil && len(l) == 0
+	}
+	return ok
+}
+
 // pendingFor checks one folder: its last listings against both sides now.
 func (e *Engine) pendingFor(r folderRun) (pendingDeletions, error) {
+	if err := historyProblem(r); err != nil {
+		return pendingDeletions{}, err
+	}
 	p1, p2, ok := findListings(r.work)
 	if !ok {
 		return pendingDeletions{}, errors.New("no sync history to compare with")
@@ -448,25 +538,10 @@ func (e *Engine) recoverExcludes(r folderRun, reason string) bool {
 		return false
 	}
 	e.logLine("%s: parked after an excludes change; no deletions pending, merging", f.Path)
+	_ = os.WriteFile(r.cfg.statePath(f, ".filters-upgraded"), nil, 0o600) // if it is cut off, the next sync goes on
 	_ = os.Remove(r.cfg.statePath(f, ".needs-repair"))
 	_ = os.Remove(r.cfg.statePath(f, ".drift-parked"))
-	if e.filtersUpgradeMerge(r) {
-		return true
-	}
-	if !exists(r.cfg.statePath(f, ".needs-repair")) && !exists(r.cfg.statePath(f, ".filters-upgraded")) {
-		// The merge failed and won't be tried again by itself: back to waiting for Repair,
-		// without checking again for this park.
-		e.markNeedsRepair(f, reason)
-		if st, err := os.Stat(r.cfg.statePath(f, ".needs-repair")); err == nil {
-			e.mu.Lock()
-			if e.exclTried == nil {
-				e.exclTried = map[string]time.Time{}
-			}
-			e.exclTried[f.Key()] = st.ModTime()
-			e.mu.Unlock()
-		}
-	}
-	return false
+	return e.filtersUpgradeMerge(r)
 }
 
 // takeRepairKeep: whether the Repair about to run keeps deletions (asked once).

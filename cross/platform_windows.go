@@ -85,6 +85,10 @@ func prepareMountPoint(target string) string {
 func unmountOS(string) error { return errNoOSUnmount }
 func forceUnmount(string)    {}
 
+// foreignMount: a drive letter in use is told apart before this, and a folder is refused by
+// prepareMountPoint unless it is empty.
+func foreignMount(string) bool { return false }
+
 // ps runs a PowerShell script. All text the script shows comes in through environment
 // variables (OCB_*), never pasted into the script, so quotes or $ in a folder name or a
 // server's error message can't change what the script does.
@@ -98,11 +102,10 @@ func ps(script string, env map[string]string) *exec.Cmd {
 	return c
 }
 
-// moveToTrash moves a folder that is no longer kept into "Removed by OpenCloud Bar" in the
-// user's profile. The Recycle Bin isn't used: outside a desktop session Windows can delete
-// permanently without reporting it, and a plain rename on the same drive can't lose data.
 // trashName says where moveToTrash puts things, for messages.
-func trashName() string { return `the "Removed by OpenCloud Bar" folder in your user folder` }
+func trashName() string {
+	return `the "Removed by OpenCloud Bar" folder (in your user folder, or on the drive it was on)`
+}
 
 func moveToTrash(path string) error {
 	abs, err := filepath.Abs(path)
@@ -114,6 +117,9 @@ func moveToTrash(path string) error {
 		return err
 	}
 	dir := filepath.Join(home, "Removed by OpenCloud Bar")
+	if v := filepath.VolumeName(abs); !strings.EqualFold(v, filepath.VolumeName(home)) {
+		dir = v + `\Removed by OpenCloud Bar` // a rename can't cross drives
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}

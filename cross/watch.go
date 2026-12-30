@@ -169,7 +169,7 @@ func ignoredLocal(rel string) bool {
 	rel = slash(rel)
 	base := rel[strings.LastIndex(rel, "/")+1:]
 	return rel == backupFolderName || strings.HasPrefix(rel, backupFolderName+"/") ||
-		strings.HasSuffix(base, ".partial") || strings.Contains(base, ".~tmp~") || reConflict.MatchString(base) ||
+		strings.HasSuffix(base, ".partial") || strings.HasSuffix(base, partialSuffix) || strings.Contains(base, ".~tmp~") || reConflict.MatchString(base) ||
 		nameMatches(liveIgnoredNames, base)
 }
 

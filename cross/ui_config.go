@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode"
 )
 
@@ -86,8 +85,8 @@ func checkFilters(name string, in []string) ([]string, error) {
 		if err := cleanText(name, l, 300); err != nil {
 			return nil, err
 		}
-		if !strings.HasPrefix(l, "- ") && !strings.HasPrefix(l, "+ ") {
-			return nil, fmt.Errorf("%s: %q must start with \"- \" (exclude) or \"+ \" (include)", name, l)
+		if !strings.HasPrefix(l, "- ") && !strings.HasPrefix(l, "+ ") && !strings.HasPrefix(l, "#") && !strings.HasPrefix(l, ";") && l != "!" {
+			return nil, fmt.Errorf("%s: %q must start with \"- \" (exclude) or \"+ \" (include), or # for a note", name, l)
 		}
 		out = append(out, l)
 	}
@@ -421,44 +420,27 @@ func (e *Engine) serveConfigPost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := map[string]any{"saved": true, "restartRequired": restart}
-	if err := e.Reload(); err != nil {
-		if !e.Status().Syncing {
-			resp["error"] = "Saved, but couldn't apply: " + err.Error()
-			writeJSON(w, http.StatusConflict, resp)
-			return
-		}
-		// Reload waits for the running sync. Saved already; apply as soon as it finishes.
+	waits, err := e.reloadOrWait()
+	if err != nil {
+		resp["error"] = "Saved, but couldn't apply: " + err.Error()
+		writeJSON(w, http.StatusConflict, resp)
+		return
+	}
+	if waits {
 		resp["pending"] = true
-		e.reloadWhenIdle()
 	}
 	writeJSON(w, 200, resp)
 }
 
-func (e *Engine) reloadWhenIdle() {
-	if !reloadRetrying.CompareAndSwap(false, true) {
-		return
+// reloadOrWait applies the settings on disk now or, while syncs run, when they end (runsIdle;
+// no folder starts before that). waits: later.
+func (e *Engine) reloadOrWait() (waits bool, err error) {
+	if err = e.Reload(); !errors.Is(err, errSyncRunning) {
+		return false, err
 	}
-	go func() {
-		defer reloadRetrying.Store(false)
-		for i := 0; i < 2000; i++ { // about 3 hours, the longest a sync may run
-			time.Sleep(5 * time.Second)
-			if !reloadRetrying.Load() {
-				return // applied when the last run ended (runsIdle)
-			}
-			e.mu.Lock()
-			q := e.quitting
-			e.mu.Unlock()
-			if q {
-				return
-			}
-			if err := e.Reload(); err == nil {
-				e.logLine("settings applied after the sync finished")
-				e.notify()
-				return
-			} else if !e.Status().Syncing {
-				e.logLine("couldn't apply saved settings: %v", err)
-				return
-			}
-		}
-	}()
+	reloadRetrying.Store(true)
+	go e.runsIdle() // in case the last run ended just now
+	return true, nil
 }
+
+const takesEffectLater = "; it takes effect when the running sync finishes"

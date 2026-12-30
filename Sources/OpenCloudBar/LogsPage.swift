@@ -9,12 +9,35 @@ enum LogReader {
         guard let size = try? h.seekToEnd() else { return nil }
         let start = size > maxBytes ? size - maxBytes : 0
         guard (try? h.seek(toOffset: start)) != nil else { return nil }
-        let data = (try? h.readToEnd()) ?? Data()
-        // A log cleared while rclone still holds it open can contain NUL bytes.
-        let text = String(decoding: data.filter { $0 != 0 }, as: UTF8.self)
+        var data = (try? h.readToEnd()) ?? Data()
+        // A log cleared while an older version's rclone still held it open can contain NUL bytes.
+        if data.contains(0) { data.removeAll { $0 == 0 } }
+        let text = String(decoding: data, as: UTF8.self)
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         if start > 0, !lines.isEmpty { lines.removeFirst() }   // the first line is cut off
-        return lines.suffix(maxLines).joined(separator: "\n")
+        return redact(lines.suffix(maxLines).joined(separator: "\n"))
+    }
+
+    private static let secrets = [
+        #"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"#,
+        #"(?i)((?:access|refresh|id)[_-]?token["'=:\s]+)[A-Za-z0-9._~+/=-]{8,}"#,
+        #"()eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"#,
+    ].map { try! NSRegularExpression(pattern: $0) }
+
+    /// Hides anything in a log that looks like a token before it is shown or copied (same as the
+    /// Windows/Linux app).
+    static func redact(_ s: String) -> String {
+        var out = s
+        for re in secrets {
+            out = re.stringByReplacingMatches(in: out, range: NSRange(out.startIndex..., in: out), withTemplate: "$1[hidden]")
+        }
+        return out
+    }
+
+    /// The file's size and time: unchanged, there is nothing to read again.
+    static func stamp(_ url: URL) -> String? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return "\(a[.size] ?? 0)|\((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
     }
 }
 
@@ -139,8 +162,7 @@ struct LogsPage: View {
                     }
                 }
                 Button("Clear…") { clear() }.accessibilityLabel("Clear…")
-                    .disabled(!exists || current.file == "drive.log")
-                    .help(current.file == "drive.log" ? "rclone keeps this file open while the drive runs" : "")
+                    .disabled(!exists)
             }
             ZStack {
                 LogTextView(text: text, sourceID: current.id)
@@ -154,11 +176,16 @@ struct LogsPage: View {
         }
         .padding(16)
         .task(id: sourceID) {
+            var last: String?
             while !Task.isCancelled {
                 let u = current.url
-                let read = await Task.detached { LogReader.tail(u) }.value
-                exists = read != nil
-                if (read ?? "") != text { text = read ?? "" }
+                let now = LogReader.stamp(u)
+                if last == nil || now != last {
+                    let read = await Task.detached { LogReader.tail(u) }.value
+                    exists = read != nil
+                    if (read ?? "") != text { text = read ?? "" }
+                    last = now
+                }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }

@@ -118,12 +118,7 @@ enum SharedLinksAPI {
     // MARK: - Parsing
 
     static func date(_ s: String?) -> Date? {
-        guard let s, !s.isEmpty else { return nil }
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        if let d = f.date(from: s) { return d }
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: s)
+        s.flatMap(ISOTime.date)
     }
 
     private static func isHTTPS(_ s: String) -> Bool {
@@ -249,11 +244,7 @@ enum SharedLinksAPI {
         let l = try await resolve(server: server, token: token, item: item, perm: perm)
         guard let p = itemPath(l.item) else { throw AuthError.message("The server's item id isn't one this version understands.") }
         var v: Any = NSNull()
-        if let exp {
-            let f = ISO8601DateFormatter()
-            f.formatOptions = [.withInternetDateTime]
-            v = f.string(from: exp)
-        }
+        if let exp { v = ISOTime.string(exp) }
         let body = try JSONSerialization.data(withJSONObject: ["expirationDateTime": v])
         let (code, data) = try await request("PATCH", server: server, path: p + "/permissions/" + esc(l.perm), token: token, body: body)
         guard code == 200 || code == 204 else { throw fail("OpenCloud didn't change the link's expiry", code, data) }
@@ -562,9 +553,11 @@ extension AppModel {
     /// Remove: a confirm dialog with the item and the link's address first; Cancel is the default.
     func removeSharedLink(_ l: SharedLinksAPI.Link) async {
         let shown = l.name + (l.dir ? "/" : "")
-        guard confirmRisky("Remove the public link to “\(shown)”?",
-                           "\(l.url)\n\nAnyone who has this link loses access to it. This can't be undone. The item itself isn't deleted.",
-                           button: "Remove Link") else { return }
+        guard await dialog({
+            self.confirmRisky("Remove the public link to “\(shown)”?",
+                              "\(l.url)\n\nAnyone who has this link loses access to it. This can't be undone. The item itself isn't deleted.",
+                              button: "Remove Link")
+        }) else { return }
         do {
             let (server, token) = try await linksAccess()
             try await SharedLinksAPI.remove(server: server, token: token, item: l.item, perm: l.perm, wantURL: l.url)

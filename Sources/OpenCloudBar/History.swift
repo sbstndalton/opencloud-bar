@@ -52,13 +52,21 @@ enum DavHistory {
             completionHandler(nil)
         }
     }
-    static let session: URLSession = {
+    static let session = makeSession(timeout: 30)
+    /// For a restore: the server can take minutes to copy a big file before it answers.
+    private static let slowSession = makeSession(timeout: 180)
+    private static func makeSession(timeout: TimeInterval) -> URLSession {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
         c.urlCache = nil
-        c.timeoutIntervalForRequest = 30
+        c.timeoutIntervalForRequest = timeout
         return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
-    }()
+    }
+
+    /// No answer to a restore: the server may still be at it.
+    struct MayStillFinish: LocalizedError {
+        var errorDescription: String? { "OpenCloud hasn't answered yet; it may still finish restoring it." }
+    }
 
     static let segmentAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#;"))
     static func esc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? "" }
@@ -72,7 +80,9 @@ enum DavHistory {
     static func requestWithHeaders(_ method: String, _ url: URL, token: String, headers: [String: String] = [:], body: String? = nil) async throws -> (Data, HTTPURLResponse?) {
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.timeoutInterval = 30
+        let restores = method == "COPY" || method == "MOVE"
+        let session = restores ? slowSession : Self.session
+        req.timeoutInterval = session.configuration.timeoutIntervalForRequest
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         if let body {
             req.setValue("application/xml", forHTTPHeaderField: "Content-Type")
@@ -83,6 +93,7 @@ enum DavHistory {
             let (data, resp) = try await session.data(for: req)
             return (data, resp as? HTTPURLResponse)
         } catch {
+            if restores { throw MayStillFinish() }
             throw AuthError.message("The server didn't answer.")
         }
     }
@@ -200,14 +211,16 @@ enum DavHistory {
     }
 
     static func httpDate(_ s: String) -> Date? {
+        for f in httpDates { if let d = f.date(from: s) { return d } }
+        return nil
+    }
+    /// Made once: a trash listing has a date per item.
+    private static let httpDates = ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss Z"].map { fmt in
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(identifier: "UTC")
-        for fmt in ["EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss Z"] {
-            f.dateFormat = fmt
-            if let d = f.date(from: s) { return d }
-        }
-        return nil
+        f.dateFormat = fmt
+        return f
     }
 
     // MARK: - Versions
@@ -451,7 +464,7 @@ enum DavHistory {
 
     /// What happens after a restore: a sync now, or when syncing resumes.
     static func afterRestoreText(paused: Bool) -> String {
-        paused ? "It comes to this computer when you resume syncing." : "The folder then syncs."
+        paused ? "It comes to this Mac when you resume syncing." : "The folder then syncs."
     }
 }
 
@@ -536,8 +549,8 @@ struct DeletedFilesPage: View {
     }
 
     private func restore(_ it: DavHistory.TrashItem) async {
-        let after = model.config.paused ? "It comes to this computer when you resume syncing." : "The folder then syncs it to this Mac."
-        guard model.confirm("Restore “\(it.path)” to where it was?", after, button: "Restore") else { return }
+        let after = model.config.paused ? "It comes to this Mac when you resume syncing." : "The folder then syncs it to this Mac."
+        guard await model.dialog({ model.confirm("Restore “\(it.path)” to where it was?", after, button: "Restore") }) else { return }
         restoring = it.id
         defer { restoring = nil }
         await model.restoreTrash(it)
@@ -619,7 +632,8 @@ extension AppModel {
                 return
             }
             guard !versions.isEmpty else { alert("No earlier versions", "OpenCloud has no earlier versions of “\(name)”."); return }
-            guard let v = DavHistory.askVersion(name, versions, paused: config.paused) else { return }
+            let (list, isPaused) = (versions, config.paused)
+            guard let v = await dialog({ DavHistory.askVersion(name, list, paused: isPaused) }) else { return }
             // Restore it.
             do {
                 guard !folderBusy(f), !exclusiveRunning else { throw AuthError.message("“\(f.displayName)” is syncing. Try again when it finishes.") }
@@ -640,9 +654,10 @@ extension AppModel {
                 Log.line("restored an earlier version of \(f.displayName)/\(rel)")
                 let paused = config.paused
                 syncNow(f)
-                alert("Restored “\(name)”", paused ? "The version is the current file in OpenCloud. It comes to this computer when you resume syncing."
+                alert("Restored “\(name)”", paused ? "The version is the current file in OpenCloud. It comes to this Mac when you resume syncing."
                                                     : "The version is the current file in OpenCloud. The folder syncs now, which brings it to this Mac.")
             } catch {
+                if error is DavHistory.MayStillFinish { syncNow(f) }
                 alert("Couldn't restore “\(name)”", error.localizedDescription)
             }
         }
@@ -695,11 +710,14 @@ extension AppModel {
                 throw AuthError.message(config.paused ? "Something is at “\(it.path)” on this Mac. Resume syncing and wait for the folder to sync, then restore."
                                                       : "Something is at “\(it.path)” on this Mac. Wait for the folder to sync, then restore.")
             }
-            try await DavHistory.restore(origin: origin, sp, it, token: token)
+            do { try await DavHistory.restore(origin: origin, sp, it, token: token) } catch let e as DavHistory.MayStillFinish {
+                syncNow(f)
+                throw e
+            }
             Log.line("restored \(it.path) from the trash of \(sp.name)")
             let paused = config.paused
             syncNow(f)
-            alert("Restored “\(it.name)”", paused ? "It's back in OpenCloud. It comes to this computer when you resume syncing."
+            alert("Restored “\(it.name)”", paused ? "It's back in OpenCloud. It comes to this Mac when you resume syncing."
                                                  : "It's back in OpenCloud. The folder syncs now, which brings it to this Mac.")
         } catch {
             alert("Couldn't restore “\(item.name)”", error.localizedDescription)

@@ -8,27 +8,30 @@ final class SetupState: ObservableObject {
     @Published var busy = false
     @Published var error: String?
     private var task: Task<Void, Never>?
+    /// The sign-in the window waits for. A cancelled one ending later changes nothing here.
+    private var attempt = 0
     var onDone: ((String) -> Void)?
 
     func signIn() {
         guard !busy else { return }
         busy = true; error = nil
         let addr = address
+        attempt += 1
+        let mine = attempt
         task = Task { [weak self] in
             do {
                 let user = try await Auth.signIn(serverURL: addr)
                 self?.busy = false
-                self?.onDone?(user)
-            } catch is CancellationError {
-                self?.busy = false
+                self?.onDone?(user)   // also after a late Cancel: the sign-in is saved
             } catch {
-                self?.busy = false
-                self?.error = error.localizedDescription
+                guard let self, self.attempt == mine else { return }
+                self.busy = false
+                if !(error is CancellationError) { self.error = error.localizedDescription }
             }
         }
     }
 
-    func cancel() { task?.cancel(); task = nil; busy = false }
+    func cancel() { attempt += 1; task?.cancel(); task = nil; busy = false }
 }
 
 struct SetupView: View {

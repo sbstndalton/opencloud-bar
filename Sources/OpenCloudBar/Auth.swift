@@ -64,6 +64,7 @@ enum Auth {
         guard var c = URLComponents(string: s), let host = c.host, !host.isEmpty else {
             throw AuthError.message("“\(raw)” isn't a valid server address")
         }
+        c.scheme = c.scheme?.lowercased()   // "Https://", as a phone's keyboard writes it
         guard secureOrLoopback(c.scheme, host) else {
             throw AuthError.message("The server address must start with https://")
         }
@@ -162,7 +163,7 @@ enum Auth {
         var allowed = CharacterSet.alphanumerics; allowed.insert(charactersIn: "-._~")
         req.httpBody = form.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: allowed) ?? "")" }
             .joined(separator: "&").data(using: .utf8)
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await DavHistory.session.data(for: req)   // no redirects: a 307 would pass the refresh token on
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let tr = try? JSONDecoder().decode(TokenResponse.self, from: data)
         if status != 200 || tr?.error != nil {
@@ -243,6 +244,7 @@ enum Auth {
     /// The whole setup: browser sign-in, keep the credentials, record them in config.json.
     static func signIn(serverURL: String) async throws -> String {
         let r = try await login(serverURL: serverURL)
+        try Task.checkCancellation()   // Cancel pressed meanwhile: nobody is signed in
         try await store(r)
         try Config.applySetup(serverURL: r.serverURL, username: r.username)
         Log.line("signed in as \(r.username) on \(r.serverURL)")

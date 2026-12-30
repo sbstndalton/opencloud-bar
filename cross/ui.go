@@ -31,6 +31,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 //go:embed ui.html
@@ -44,7 +46,7 @@ var iconPNG []byte
 const (
 	sessionCookie = "ocb_session"
 	loginCodeTTL  = 60 * time.Second
-	sessionTTL    = 12 * time.Hour
+	sessionTTL    = 12 * time.Hour    // since its last use: an open page asks every few seconds
 	uiHeader      = "X-OpenCloud-Bar" // must be present on every changing request
 )
 
@@ -160,6 +162,7 @@ func (u *webUI) validSession(r *http.Request) bool {
 		delete(u.sessions, c.Value)
 		return false
 	}
+	u.sessions[c.Value] = u.now().Add(sessionTTL)
 	return true
 }
 
@@ -205,7 +208,13 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func jsonErr(w http.ResponseWriter, code int, err error) {
-	writeJSON(w, code, map[string]string{"error": err.Error()})
+	writeJSON(w, code, map[string]string{"error": sentence(err)})
+}
+
+// sentence is an error as the page and dialogs show it: with a capital letter.
+func sentence(err error) string {
+	r, n := utf8.DecodeRuneInString(err.Error())
+	return string(unicode.ToUpper(r)) + err.Error()[n:]
 }
 
 func jsonOK(w http.ResponseWriter, err error) {
@@ -280,9 +289,10 @@ func (u *webUI) handler(e *Engine) http.Handler {
 		}
 		jsonOK(w, nil)
 	})
+	mux.HandleFunc("POST /ui/api/stop", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, stopNow(e)) })
 	mux.HandleFunc("POST /ui/api/connect", func(w http.ResponseWriter, r *http.Request) { e.Connect(); jsonOK(w, nil) })
 	mux.HandleFunc("POST /ui/api/eject", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, e.Eject()) })
-	mux.HandleFunc("POST /ui/api/reload", func(w http.ResponseWriter, r *http.Request) { jsonOK(w, e.Reload()) })
+	mux.HandleFunc("POST /ui/api/reload", func(w http.ResponseWriter, r *http.Request) { _, err := e.reloadOrWait(); jsonOK(w, err) })
 	mux.HandleFunc("POST /ui/api/setup", func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
 			ServerURL string `json:"serverURL"` // typed on the page: no dialog needed
@@ -309,7 +319,7 @@ func (u *webUI) handler(e *Engine) http.Handler {
 			return
 		}
 		if err := e.SignOut(b.Force); err != nil {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "uploads": true})
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "uploads": askUploads(err)})
 			return
 		}
 		jsonOK(w, nil)
@@ -579,8 +589,7 @@ func (u *webUI) serveLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: sess, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		MaxAge: int(sessionTTL / time.Second),
-	})
+	}) // no MaxAge: sessions decides how long it is good for
 	dest := "/ui/"
 	if s := r.URL.Query().Get("to"); validSection(s) {
 		dest += "#" + s
@@ -638,6 +647,11 @@ type uiFolder struct {
 func (e *Engine) uiState() map[string]any {
 	st := e.Status()
 	cfg := e.config()
+	if reloadRetrying.Load() { // saved, and in effect when the running sync ends: show what was saved
+		if next, err := loadConfig(); err == nil {
+			cfg = next
+		}
+	}
 	folders := make([]uiFolder, 0, len(st.Folders))
 	for _, f := range st.Folders {
 		uf := uiFolder{FolderStatus: f, Remote: f.Path, ExtraFilters: []string{}}
@@ -800,7 +814,11 @@ func (e *Engine) serveOpen(w http.ResponseWriter, r *http.Request) {
 		}
 		openPath(local)
 	case "drive":
-		openPath(expand(cfg.MountPoint))
+		if !e.Status().DriveMounted {
+			jsonErr(w, http.StatusConflict, errors.New("The drive isn't connected. Choose Connect Drive first."))
+			return
+		}
+		openPath(e.mountTarget())
 	case "web":
 		base, err := normalizeServerURL(cfg.ServerURL)
 		if err != nil {

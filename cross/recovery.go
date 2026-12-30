@@ -21,8 +21,10 @@ const (
 	outcomeDrift                      // listings say the two sides differ ("out of sync"): a merge fixes it
 	outcomeNeedsResync                // sync history unusable for another reason (listings lost)
 	outcomeFiltersChanged             // the filters file changed since the last sync: rclone wants a resync
+	outcomeEmptySide                  // everything on one side is gone; side says which
 	outcomeBigChange                  // safety abort: too many deletes, or all files changed on one side
 	outcomeSignedOut                  // the token command said the sign-in is gone
+	outcomeLocked                     // a sync that was cut off still holds the lock: it expires by itself
 	outcomeFailed                     // anything else: retried on the next run
 )
 
@@ -37,10 +39,28 @@ type bisyncResult struct {
 	timeout bool   // interrupted because it ran too long (not quit or sleep)
 }
 
+// reFileLine is a line about one file, or progress: at INFO rclone writes one for every file.
+var reFileLine = regexp.MustCompile(`^(?:\d{4}/\d\d/\d\d \d\d:\d\d:\d\d )?(?:INFO|DEBUG)\s*: (.*)$`)
+
+// verdictText is out without the INFO and DEBUG lines, which name files: a file called "why we
+// are out of sync, run --resync.txt" must not decide what happens to the folder. Only rclone's
+// word that it got a signal is at INFO.
+func verdictText(out string) string {
+	var b strings.Builder
+	for _, l := range strings.Split(out, "\n") {
+		if m := reFileLine.FindStringSubmatch(l); m != nil && !strings.HasPrefix(m[1], "Signal received: ") {
+			continue
+		}
+		b.WriteString(l + "\n")
+	}
+	return b.String()
+}
+
 // classifyBisync sorts a failed run. Order matters: a run that drifted keeps printing
 // "retryable without --resync" (--recover falls back to the old listings, which differ the
 // same way), so drift is checked before the retryable case.
 func classifyBisync(out string, timedOut bool) bisyncResult {
+	out = verdictText(out)
 	switch {
 	case strings.Contains(out, errSignedOut.Error()):
 		return bisyncResult{outcome: outcomeSignedOut}
@@ -49,7 +69,7 @@ func classifyBisync(out string, timedOut bool) bisyncResult {
 	case timedOut, strings.Contains(out, "Signal received: "), strings.Contains(out, "Attempting to gracefully shutdown"),
 		strings.Contains(out, "Bisync interrupted"), strings.Contains(out, "context canceled"):
 		return bisyncResult{outcome: outcomeInterrupted, timeout: timedOut}
-	case strings.Contains(out, "out of sync") || strings.Contains(out, "not equal in listing"):
+	case strings.Contains(out, "are out of sync, run --resync") || strings.Contains(out, "not equal in listing. Path1: "):
 		r := bisyncResult{outcome: outcomeDrift}
 		for _, line := range strings.Split(out, "\n") {
 			if m := driftPathRe.FindStringSubmatch(line); m != nil {
@@ -58,8 +78,12 @@ func classifyBisync(out string, timedOut bool) bisyncResult {
 			}
 		}
 		return r
-	case strings.Contains(out, "Safety abort") || strings.Contains(out, "too many deletes") ||
-		strings.Contains(out, "all files were changed"):
+	case strings.Contains(out, "Empty current Path1 listing. "): // everything (not excluded) is gone there
+		return bisyncResult{outcome: outcomeEmptySide, side: "Path1"}
+	case strings.Contains(out, "Empty current Path2 listing. "):
+		return bisyncResult{outcome: outcomeEmptySide, side: "Path2"}
+	case strings.Contains(out, "Safety abort: ") || strings.Contains(out, "Failed to bisync: too many deletes") ||
+		strings.Contains(out, "Failed to bisync: all files were changed"):
 		r := bisyncResult{outcome: outcomeBigChange}
 		if i := strings.Index(out, "Safety abort"); i >= 0 {
 			line, _, _ := strings.Cut(out[i:], "\n")
@@ -74,6 +98,13 @@ func classifyBisync(out string, timedOut bool) bisyncResult {
 	// "retryable without --resync" too: retrying would fail forever, so check this first.
 	case strings.Contains(out, "filters file has changed"):
 		return bisyncResult{outcome: outcomeFiltersChanged}
+	case strings.Contains(out, "prior lock file found: "):
+		return bisyncResult{outcome: outcomeLocked}
+	// The listings are gone or were put back to an empty one (a merge cut off early). rclone calls
+	// that retryable too, but every retry ends the same way.
+	case strings.Contains(out, "cannot find prior Path1 or Path2 listings"), strings.Contains(out, "empty prior Path1 listing"),
+		strings.Contains(out, "empty prior Path2 listing"):
+		return bisyncResult{outcome: outcomeNeedsResync}
 	case strings.Contains(out, "retryable without --resync"):
 		return bisyncResult{outcome: outcomeFailed}
 	case strings.Contains(out, "Must run --resync") || strings.Contains(out, "--resync to recover"):

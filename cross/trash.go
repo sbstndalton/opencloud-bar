@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -232,7 +233,7 @@ func restoreTrashItem(ctx context.Context, origin string, sp trashSpace, it Tras
 	}
 	resp, err = davDo(ctx, "MOVE", davURLOf(tu, "", key), tok, map[string]string{"Destination": dest, "Overwrite": "F"}, "")
 	if err != nil {
-		return err
+		return mayStillFinish(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
@@ -346,13 +347,24 @@ func (e *Engine) ListTrash(all bool) (TrashList, error) {
 		return TrashList{}, err
 	}
 	res := TrashList{Items: []TrashItem{}, Problems: append([]string{}, problems...)}
-	for _, sp := range spaces {
-		items, err := listTrash(ctx, urlOrigin(base), sp, tok)
-		if err != nil {
-			res.Problems = append(res.Problems, fmt.Sprintf("%s: %v", sp.Name, err))
+	lists := make([][]TrashItem, len(spaces))
+	errs := make([]error, len(spaces))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 4) // spaces asked at once
+	for i, sp := range spaces {
+		wg.Go(func() {
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			lists[i], errs[i] = listTrash(ctx, urlOrigin(base), sp, tok)
+		})
+	}
+	wg.Wait()
+	for i, sp := range spaces {
+		if errs[i] != nil {
+			res.Problems = append(res.Problems, fmt.Sprintf("%s: %v", sp.Name, errs[i]))
 			continue
 		}
-		for _, it := range items {
+		for _, it := range lists[i] {
 			if !all && it.Folder == "" {
 				res.Hidden++
 				continue
@@ -383,7 +395,7 @@ func (e *Engine) RestoreTrash(spaceID, key string) error {
 	if err != nil {
 		return fmt.Errorf("signed out: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), restoreTimeout)
 	defer cancel()
 	spaces, _, err := trashSpaces(ctx, cfg, base, tok)
 	if err != nil {
@@ -448,6 +460,9 @@ func (e *Engine) restoreTrashChecked(ctx context.Context, cfg Config, origin str
 	if err := restoreTrashItem(ctx, origin, sp, it, tok); err != nil {
 		if errors.Is(err, errRestoreExists) {
 			return fmt.Errorf("something is at “%s” in OpenCloud again; rename or move it first, then restore (nothing was overwritten)", loc)
+		}
+		if errors.Is(err, errNoAnswer) {
+			e.syncSoon(f)
 		}
 		return err
 	}

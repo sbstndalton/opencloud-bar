@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -143,7 +144,22 @@ func fetchAccount(ctx context.Context, serverURL, tok string, info *accountInfo)
 			} `json:"data"`
 		} `json:"ocs"`
 	}
-	if err := ocGet(ctx, base, "/ocs/v1.php/cloud/capabilities", url.Values{"format": {"json"}}, "", &caps); err != nil {
+	// The three answers don't depend on each other: ask for them at the same time.
+	var me struct {
+		DisplayName string `json:"displayName"`
+		Mail        string `json:"mail"`
+		SamAccount  string `json:"onPremisesSamAccountName"`
+	}
+	var meErr, quotaErr error
+	var quota *quotaInfo
+	var wg sync.WaitGroup
+	if tok != "" {
+		wg.Go(func() { meErr = ocGet(ctx, base, "/graph/v1.0/me", nil, tok, &me) })
+		wg.Go(func() { quota, quotaErr = fetchQuota(ctx, base, tok) })
+	}
+	err = ocGet(ctx, base, "/ocs/v1.php/cloud/capabilities", url.Values{"format": {"json"}}, "", &caps)
+	wg.Wait()
+	if err != nil {
 		info.Errors = append(info.Errors, "server details: "+err.Error())
 	} else {
 		d := caps.OCS.Data
@@ -154,22 +170,17 @@ func fetchAccount(ctx context.Context, serverURL, tok string, info *accountInfo)
 	if tok == "" {
 		return
 	}
-	var me struct {
-		DisplayName string `json:"displayName"`
-		Mail        string `json:"mail"`
-		SamAccount  string `json:"onPremisesSamAccountName"`
-	}
-	if err := ocGet(ctx, base, "/graph/v1.0/me", nil, tok, &me); err != nil {
-		info.Errors = append(info.Errors, "account: "+err.Error())
+	if meErr != nil {
+		info.Errors = append(info.Errors, "account: "+meErr.Error())
 	} else {
 		info.DisplayName, info.Email = me.DisplayName, me.Mail
 		if me.SamAccount != "" {
 			info.Username = me.SamAccount
 		}
 	}
-	if q, err := fetchQuota(ctx, base, tok); err != nil {
-		info.Errors = append(info.Errors, "storage: "+err.Error())
+	if quotaErr != nil {
+		info.Errors = append(info.Errors, "storage: "+quotaErr.Error())
 	} else {
-		info.Quota = q
+		info.Quota = quota
 	}
 }

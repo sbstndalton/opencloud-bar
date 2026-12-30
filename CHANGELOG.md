@@ -4,6 +4,47 @@ All notable changes to OpenCloud Bar. The format follows [Keep a Changelog](http
 
 The release workflow copies the section for a tag into that tag's GitHub release, so every version heading must stay in the form `## [X.Y.Z] - date`.
 
+## [2.8.0] - 2026-12-30
+
+### Fixed: syncing and Repair (Mac, Windows and Linux)
+- **Switching servers or accounts during a sync (Mac) could delete local files.** A running sync now keeps the settings it started with, and a new sign-in takes effect when it ends. Windows and Linux already waited; they now also stop the old server's sync.
+- **A sync that is cut off always goes on by itself.** Stop, Quit, a crash or a power cut could leave a folder on "rclone failed; will retry" for good (its second sync, or a folder kept empty and filled later), show a large deletion that never happened (during the merge after an excludes change), or bring deleted files back. The app now keeps the listings of the last good sync and goes back to them, and the leftover lock no longer holds up the next sync for ten minutes.
+- **Half-finished downloads are removed** instead of being synced to OpenCloud as `name.1a2b3c4d.partial` files. This happened on Windows whenever the app quit during a download, and on every system after a crash.
+- **Repair stays marked until it finishes.** A Repair that was interrupted used to clear the mark, so the next plain sync could merge and bring back what you chose to keep deleted.
+- **"Keep Them Deleted" is never offered on another server's or another folder's history.** Everything missing there looked deleted.
+- **A folder that is empty on both sides** failed forever after its first sync. It now syncs as soon as something is put into it.
+- **An emptied side is named as that**, never offered as a large deletion to allow, also when only excluded files are left. The Mac didn't recognize an emptied OpenCloud folder at all.
+- **Stop Keeping works on a folder that can't sync** (it needs Repair, a large deletion is blocked, or a side is gone). Its files then stay where they are and the message says where.
+- **Changes are no longer forgotten** when they come in while syncing is paused, signed out, or the server is busy.
+- **Pausing during the server memory check (tunnel setups)** stopped the interval syncs until something else started one.
+- **Keep This Version** copies the current file to the backups first and then replaces it in one step, so a failure in between can't reach OpenCloud as a deletion.
+- File names no longer decide how a sync's end is read (a file called "out of sync, run --resync.txt" could ask for a Repair).
+
+### Fixed: sign-in and settings
+- A credential store that doesn't answer (Linux, Windows) isn't taken for a sign-out any more, the newest sign-in is always used, and a slow refresh can't lose its lock to another process.
+- Choosing **Sign In** again replaces an attempt whose tab was closed. A sign-in cancelled on the Mac stores nothing. The refresh token never follows a redirect.
+- Restoring a big file waits up to 3 minutes and says that OpenCloud may still finish, instead of failing after 15 or 30 seconds.
+- Settings page (Windows, Linux): **Save Excludes** no longer undoes **Choose Subfolders**; what you type keeps its caret and is saved when you leave the field, not half typed; checkboxes and notices follow what really is set; the page stays signed in while it is open.
+- Mac: open dialogs no longer hold up syncing, changing a setting keeps edits made to `config.json` by hand, `drive.log` stays under 5 MB, and the log page hides tokens.
+- Files and folders with `:` or `\` in their names work in the file pickers and Recent Changes on Linux.
+- Tray (Windows, Linux): an open dialog no longer blocks the menu or Quit, and **Open OpenCloud Drive** never opens the empty mount folder.
+- Drives and mounts that aren't this app's are never unmounted. Linux: files on another disk go to that disk's trash.
+
+### Added
+- **Stop Current Sync** on Windows and Linux too: in the tray, on the Folders page, as `opencloud-bar stop` and `POST /stop`.
+
+### Changed
+- The Mac, Windows and Linux apps use the same words for the same settings, states and errors.
+- Faster: see the numbers below, measured on Linux; a Mac's will differ.
+
+| | 2.7.4 | 2.8.0 |
+|---|---|---|
+| Handling the output of a sync of 40,000 files (Windows, Linux) | 9.5 s | under 0.01 s |
+| Opening the Account page, server answering in 60 ms (Windows, Linux) | 182 ms | 61 ms |
+| Counting files that never sync, 20,000 files (Windows, Linux) | 214 ms | 149 ms |
+| Reading a listing of 20,000 files for Repair (Mac) | 2380 ms | 213 ms |
+| Reading 20,000 lines of a sync's output (Mac) | 452 ms | 106 ms |
+
 ## [2.7.4] - 2026-12-11
 
 ### Fixed

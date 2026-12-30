@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -176,10 +177,16 @@ func cleanServerText(s string) string {
 		}
 		return r
 	}, s)
-	if len(s) > 200 {
-		s = s[:200] + "…"
+	return shortText(s, 200)
+}
+
+// shortText shortens s to at most n characters.
+func shortText(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
 	}
-	return s
+	return string(r[:n-1]) + "…"
 }
 
 // itemDavURL is the WebDAV URL (for the server's API, not rclone) of rel in kept folder f.
@@ -246,7 +253,10 @@ func (e *Engine) ShareLinkReuse(key, rel string, o ShareOptions, newLink bool) (
 	if len(o.Password) > 200 || hasControl(o.Password) {
 		return ShareResult{}, errors.New("that password can't be used")
 	}
-	rel = strings.Trim(strings.ReplaceAll(rel, "\\", "/"), "/")
+	rel, err := cleanRel(rel)
+	if err != nil {
+		return ShareResult{}, err
+	}
 	if skipChange(rel) && rel != "" {
 		return ShareResult{}, errors.New("that file can't be shared from here")
 	}
@@ -318,17 +328,11 @@ func (e *Engine) ListItems(key, sub string) ([]Item, error) {
 	if !ok {
 		return nil, fmt.Errorf("%q isn't a kept folder", key)
 	}
-	sub = strings.Trim(sub, "/")
-	for _, p := range strings.Split(sub, "/") {
-		// "\" too: a separator on Windows.
-		if p == ".." || p == "." || hasControl(p) || strings.ContainsAny(p, `\:`) {
-			return nil, errors.New("not a path in the folder")
-		}
+	sub, err := cleanRel(sub)
+	if err != nil {
+		return nil, err
 	}
-	dir := e.config().Local(f)
-	if sub != "" {
-		dir += string(os.PathSeparator) + strings.ReplaceAll(sub, "/", string(os.PathSeparator))
-	}
+	dir := filepath.Join(e.config().Local(f), filepath.FromSlash(sub))
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, errors.New("couldn't list that folder")

@@ -163,7 +163,11 @@ final class AppModel: ObservableObject {
     /// Each folder's last run (pacing: a large folder syncs less often on the timer).
     private var runTimes: [String: (start: Date, dur: TimeInterval)] = [:]
     /// Running bisyncs (Quit interrupts them).
-    private var procs: [ObjectIdentifier: Process] = [:]
+    private var procs: [ObjectIdentifier: Process] = [:] {
+        didSet { if canStopSync == procs.isEmpty { canStopSync = !procs.isEmpty } }
+    }
+    /// An rclone sync runs, so there is something for Stop Current Sync to stop.
+    @Published private(set) var canStopSync = false
 
     /// Whether a folder's excludes must wait: it syncs now, or waits to.
     func folderBusy(_ f: KeptFolder) -> Bool {
@@ -294,10 +298,18 @@ final class AppModel: ObservableObject {
 
     private func startTicker() {
         guard ticker == nil else { return }
-        ticker = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
         }
+        ticker = t
+        Self.schedule(t)
         tick()
+    }
+
+    /// Runs a timer also while a dialog is open: one that waits for an answer must not hold up syncing.
+    static func schedule(_ t: Timer) {
+        RunLoop.main.add(t, forMode: .default)
+        RunLoop.main.add(t, forMode: .modalPanel)
     }
 
     private var lastSuccessURL: URL { config.stateURL.appendingPathComponent("last-success.json") }
@@ -306,15 +318,13 @@ final class AppModel: ObservableObject {
     private func loadLastSuccess() -> [String: Date] {
         guard let data = try? Data(contentsOf: lastSuccessURL),
               let raw = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-        let f = ISO8601DateFormatter()
-        return raw.compactMapValues { f.date(from: $0) }
+        return raw.compactMapValues(ISOTime.date)
     }
 
     private func saveLastSuccess() {
-        let f = ISO8601DateFormatter()
         var out: [String: String] = [:]
         for k in config.kept {
-            if let d = status[k.key]?.lastSuccess { out[k.stateName] = f.string(from: d) }
+            if let d = status[k.key]?.lastSuccess { out[k.stateName] = ISOTime.string(d) }
         }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -403,7 +413,13 @@ final class AppModel: ObservableObject {
         }
         if driveWanted, tunnelUp, mount == nil, Date() >= mountRestartAt { startMount() }
         if !timerOn, !exclOn, exclQ.isEmpty, !config.paused, tunnelUp, Date() >= nextSyncAt, !config.kept.isEmpty { startSyncAll(manual: false) }
+        if tunnelUp { startQueued() }   // what waited out a pause or a sign-out
+        if Date() >= driveLogCheckAt {
+            driveLogCheckAt = Date().addingTimeInterval(600)
+            Task.detached(priority: .utility) { Log.trimOpen(Log.url("drive.log")) }   // rclone keeps it open for weeks
+        }
     }
+    private var driveLogCheckAt = Date.distantPast
 
     // The tunnel runs as a launchd agent rather than a child of this app: macOS Local Network
     // privacy blocks LAN connections made by an app's children until the user allows it,
@@ -729,21 +745,23 @@ final class AppModel: ObservableObject {
         updateBusy()
         Task { [weak self] in
             guard let self else { return }
-            let busy = await self.serverTooBusy()
+            let busy = await self.serverProblem()
             self.starting -= 1
             for f in folders {
                 self.startingKeys[f.key, default: 1] -= 1
                 if self.startingKeys[f.key] ?? 0 <= 0 { self.startingKeys[f.key] = nil }
             }
             if timer { self.timerStarting = false }
-            if busy {
+            if let busy {
                 for f in folders {
                     // Don't hide a warning or a running sync behind "busy".
                     switch self.status[f.key]?.state {
-                    case .idle?, .ok?, .skipped?, .failed?: self.status[f.key]?.state = .skipped("server busy")
+                    case .idle?, .ok?, .skipped?, .failed?: self.status[f.key]?.state = .skipped(busy)
                     default: break
                     }
                 }
+                // A change live sync saw stays noted: it is tried again after the usual gap.
+                if !timer { self.live.notStarted(folders.map(\.key).filter { self.running[$0] == nil }) }
             } else if !self.quitting {
                 for f in folders { self.enqueue(WorkItem(key: f.key, manual: manual, prio: !timer, timer: timer)) }
             }
@@ -798,7 +816,7 @@ final class AppModel: ObservableObject {
         if syncing != b { syncing = b }
     }
     private var canStart: Bool {
-        !quitting && !exclOn && exclQ.isEmpty && !config.paused && configError == nil && !signedOut
+        !quitting && !exclOn && exclQ.isEmpty && !config.paused && configError == nil && !signedOut && setupWaiting == nil
     }
 
     private func timerCheck() {
@@ -821,7 +839,12 @@ final class AppModel: ObservableObject {
 
     private func pick() -> WorkItem? {
         guard canStart else {
-            if config.paused || quitting || signedOut { work = [] }
+            if config.paused || quitting || signedOut {
+                // The timer's folders sync again after resuming. What live sync or a new folder
+                // queued is kept: the timer alone might not come back to it for hours.
+                if !quitting { queuedKeys.formUnion(work.filter(\.prio).map(\.key)) }
+                work = []
+            }
             return nil
         }
         for wantPrio in [true, false] {
@@ -833,7 +856,13 @@ final class AppModel: ObservableObject {
     }
 
     private func dispatch() {
-        guard canStart else { return }
+        guard canStart else {
+            // Paused or signed out meanwhile (the memory check can take a while): what waits is
+            // put away as in pick(), or the timer would count as still running after resuming.
+            _ = pick()
+            timerCheck()
+            return
+        }
         var avail = Set(work.filter { running[$0.key] == nil }.map(\.key)).count
         while lanes < config.parallel, avail > 0 {
             lanes += 1
@@ -873,8 +902,12 @@ final class AppModel: ObservableObject {
     /// The last run ended: a waiting exclusive action runs, else the queued folders start.
     private func runsIdle() {
         guard isIdle else { return }
-        if lastMessage == "Stopping the sync…" { lastMessage = nil }
+        if lastMessage == Self.stoppingText { lastMessage = nil }
         batchN = 0; batchDone = 0
+        if let user = setupWaiting, !quitting {
+            setupWaiting = nil
+            finishSetup(username: user)
+        }
         if !exclQ.isEmpty, !quitting {
             let body = exclQ.removeFirst()
             exclOn = true
@@ -900,24 +933,24 @@ final class AppModel: ObservableObject {
         startSyncAll(manual: false, only: q)
     }
 
-    /// Returns true if the server is short on memory (or unreachable) and we should not add load.
-    private func serverTooBusy() async -> Bool {
+    /// Why no sync should start now: the server is short on memory, or unreachable. nil: go on.
+    private func serverProblem() async -> String? {
         // The memory check runs over ssh, so it only applies with the tunnel.
-        guard config.tunnel, config.minServerAvailableMiB > 0 else { return false }
+        guard config.tunnel, config.minServerAvailableMiB > 0 else { return nil }
         let r = await Shell.run("/usr/bin/ssh", ["-o", "BatchMode=yes", "-o", "ControlMaster=no",
                                                  "-o", "ControlPath=\(controlPath)", "--", config.sshHost,
                                                  "awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo"], timeout: 20)
         guard r.status == 0, let mib = Int(r.output.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             lastMessage = "Server unreachable; sync skipped"
-            return true
+            return "server unreachable"
         }
         if mib < config.minServerAvailableMiB {
             lastMessage = "Server low on memory (\(mib) MiB); sync skipped"
             Log.line("sync skipped: server has \(mib) MiB available")
-            return true
+            return "server busy"
         }
         lastMessage = nil
-        return false
+        return nil
     }
 
     private func waitForTunnel() async -> Bool {
@@ -940,8 +973,10 @@ final class AppModel: ObservableObject {
     private var repairKeep: [String: Bool] = [:]
     private var exclTried: [String: Date] = [:]
 
-    /// One kept folder's paths for a run.
+    /// One kept folder's paths for a run, and the settings it started with: a sign-in to another
+    /// server meanwhile must not mix the two in one run or in its history.
     private struct FolderRun {
+        let cfg: Config
         let f: KeptFolder
         let local: URL, work: URL, filters: URL, serverFile: URL, marker: URL
     }
@@ -952,7 +987,10 @@ final class AppModel: ObservableObject {
     @discardableResult
     private func syncFolder(_ f: KeptFolder, mode: SyncMode) async -> Bool {
         live.remoteSyncStarted(f.key)   // server checks running now don't count
+        let began = Date()
         let ok = await syncFolderRun(f, mode: mode)
+        // Pacing: how long it took. A failed or interrupted run is tried again on the normal schedule.
+        runTimes[f.key] = ok ? (began, Date().timeIntervalSince(began)) : (Date(), 0)
         live.remoteSyncEnded(f, ok: ok)   // the ETag after the sync is the new baseline
         return ok
     }
@@ -960,10 +998,7 @@ final class AppModel: ObservableObject {
     private func syncFolderRun(_ f: KeptFolder, mode: SyncMode) async -> Bool {
         let began = Date()
         runTrigger[f.key] = live.ownStart(f.key)
-        defer {
-            live.ownEnd(f.key, began: began); runTrigger[f.key] = nil
-            runTimes[f.key] = (began, Date().timeIntervalSince(began))   // pacing
-        }
+        defer { live.ownEnd(f.key, began: began); runTrigger[f.key] = nil }
         activeNames[f.key] = f.displayName
         activeFiles[f.key] = 0
         defer {
@@ -973,11 +1008,17 @@ final class AppModel: ObservableObject {
             transferRun[f.key] = nil
         }
         let fm = FileManager.default
+        let config = self.config   // as it is now, for the whole run
         let parkedReason = mode == .driftRetry || mode == .excludesRecover ? needsRepairReason(f) : nil
         status[f.key]?.state = .syncing
         let marker = stateFile(f, ".initialised")
         let initialised = fm.fileExists(atPath: marker.path)
-        let first = !initialised || mode == .repair
+        let work = workDir(f)
+        // A folder that was empty on both sides at its last sync has an empty history, which
+        // bisync refuses for good ("empty prior Path1 listing"). Nothing was there, so no deletion
+        // can be waiting: it merges as on its first sync.
+        let emptyBefore = initialised && mode == .normal && Pending.emptyHistory(work)
+        let first = !initialised || mode == .repair || emptyBefore
 
         if mode == .normal, let reason = needsRepairReason(f) {
             status[f.key]?.state = .needsRepair(reason); return false
@@ -1004,7 +1045,6 @@ final class AppModel: ObservableObject {
             status[f.key]?.state = .failed(Self.missingLocalText(f.displayName)); return stillParked()
         }
         // Sync history is only valid for the server and account it was made with.
-        let work = workDir(f)
         let serverFile = work.appendingPathComponent("server.txt")
         if initialised, mode != .repair,
            let saved = try? String(contentsOf: serverFile, encoding: .utf8),
@@ -1022,13 +1062,19 @@ final class AppModel: ObservableObject {
         }
         let filters = filtersURL(f)
         let filterText = filterText(f)
-        let run = FolderRun(f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker)
-        let old = try? String(contentsOf: filters, encoding: .utf8)
+        let run = FolderRun(cfg: config, f: f, local: local, work: work, filters: filters, serverFile: serverFile, marker: marker)
+        let old: String?
+        do { old = fm.fileExists(atPath: filters.path) ? try String(contentsOf: filters, encoding: .utf8) : nil } catch {
+            status[f.key]?.state = .failed("couldn't read the folder's excludes: \(error.localizedDescription)")
+            return stillParked()
+        }
         // Only rewrite when changed: bisync insists on a resync after a filters change. A retry
         // for listing drift or an approved deletion still uses the filters that made its
         // listings; the new ones apply on a later normal sync.
         if old != filterText, mode != .allowBigDeletion, mode != .driftRetry {
+            // (Not when an earlier change's merge was cut off: the history isn't the old set's.)
             let flushOld = old != nil && initialised && !first && mode == .normal
+                && !fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path)
             if flushOld {
                 // The excludes changed, so rclone will want a resync: a merge, which can't carry a
                 // deletion across and brings deleted files back from the other side. First finish
@@ -1041,7 +1087,7 @@ final class AppModel: ObservableObject {
                     // would want a resync, and that merge would bring back the deletions this sync
                     // didn't carry across. The next sync tries this again.
                     Log.line("\(f.path): the sync before the excludes change didn't finish; keeping the old excludes until it does")
-                    let res = BisyncResult.classify(flush.output, timedOut: flush.status == 124)
+                    let res = BisyncResult.classify(flush)
                     if res.outcome == .drift {
                         parkDrift(f, AutoMerge.driftReason(res.path, "choose Repair when it's quiet"))
                     } else if res.outcome == .filtersChanged {
@@ -1079,7 +1125,16 @@ final class AppModel: ObservableObject {
         }
 
         if first {
-            return await merge(run, kind: mode == .repair ? "merge (repair)" : "merge (first sync)").ok
+            // Until this merge is done it is a first sync again: a cut-off one leaves listings
+            // that a plain sync can't use.
+            if emptyBefore { try? fm.removeItem(at: marker) }
+            return await merge(run, kind: mode == .repair ? "merge (repair)" : emptyBefore ? Changes.kindEmptyBefore : "merge (first sync)").ok
+        }
+        if mode == .normal, fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path) {
+            // The merge for changed excludes was cut off. rclone noted the new excludes already, so
+            // a plain sync would compare with listings made with the old ones and take every file
+            // excluded since for deleted.
+            return await filtersUpgradeMerge(run)
         }
         var extra: [String] = []
         if mode == .allowBigDeletion {
@@ -1088,7 +1143,7 @@ final class AppModel: ObservableObject {
             if localMissingOrEmpty(local) {
                 status[f.key]?.state = .failed(Self.missingLocalText(f.displayName)); return false
             }
-            if let why = await remoteProblem(f) {
+            if let why = await remoteProblem(run) {
                 status[f.key]?.state = .failed(why); return false
             }
             extra = ["--force"]
@@ -1098,7 +1153,7 @@ final class AppModel: ObservableObject {
             if mode == .driftRetry { Log.line("\(f.path): syncs again without a merge; no repair needed") }
             succeeded(run); return true
         }
-        let res = BisyncResult.classify(r.output, timedOut: r.status == 124)
+        let res = BisyncResult.classify(r)
         if mode == .driftRetry {
             // Still not settled: it keeps waiting for Repair, and the next interval tries again.
             Log.line("\(f.path): still needs repair (plain sync failed)")
@@ -1138,22 +1193,19 @@ final class AppModel: ObservableObject {
 
     /// The one merge after the folder's filters changed (an upgrade changed the app's own
     /// filter line, or the user changed the excludes or subfolders): a normal backed-up merge,
-    /// tried once, not counted toward the daily automatic-merge limit. An emptied side is never
-    /// merged into.
+    /// not counted toward the daily automatic-merge limit. The marker stays until a merge finishes
+    /// (succeeded): after one that was cut off, a plain sync would take the excluded files for
+    /// deleted ones. An emptied side is never merged into.
     private func filtersUpgradeMerge(_ run: FolderRun) async -> Bool {
         let f = run.f
         if localMissingOrEmpty(run.local) {
             status[f.key]?.state = .failed(Self.missingLocalText(f.displayName)); return false
         }
-        if let why = await remoteProblem(f) {
+        if let why = await remoteProblem(run) {
             status[f.key]?.state = .failed(why); return false
         }
-        let marker = stateFile(f, ".filters-upgraded")
-        try? FileManager.default.removeItem(at: marker)   // once: if it fails, Repair as usual
         Log.line("\(f.path): the excludes changed; merging once, newer copy wins")
-        let (ok, outcome) = await merge(run, kind: "merge (excludes changed)")
-        if !ok, outcome == .interrupted { FileManager.default.createFile(atPath: marker.path, contents: nil) }
-        return ok
+        return await merge(run, kind: "merge (excludes changed)").ok
     }
 
     /// `bisync --resync --resync-mode newer`: for each file the newer copy wins and no file is
@@ -1169,10 +1221,10 @@ final class AppModel: ObservableObject {
         for pass in 1...2 {
             // Each pass gets its own backup folder: a file the second pass replaces again must
             // not overwrite the first pass's backup of it.
-            let backups = Backups.args(config.stateURL, config.remote(for: run.f), run.f.stateName, pass == 1 ? stamp : "\(stamp)-\(pass)")
+            let backups = Backups.args(run.cfg.stateURL, run.cfg.remote(for: run.f), run.f.stateName, pass == 1 ? stamp : "\(stamp)-\(pass)")
             let r = await bisync(run, kind: kind, extra: ["--resync", "--resync-mode", "newer"] + backups)
             if r.status == 0 { succeeded(run); return (true, nil) }
-            let res = BisyncResult.classify(r.output, timedOut: r.status == 124)
+            let res = BisyncResult.classify(r)
             if res.outcome != .drift || pass == 2 || quitting {
                 if res.outcome == .drift {
                     parkDrift(run.f, AutoMerge.driftReason(res.path, driftNote))
@@ -1190,25 +1242,42 @@ final class AppModel: ObservableObject {
     private func bisync(_ run: FolderRun, kind: String, extra: [String]) async -> Shell.Result {
         // INFO: bisync then says what it copies and deletes, for Recent Changes (Changes.swift),
         // and a merge's every copy can be checked afterwards.
-        let level = "INFO"
-        let args = ["bisync", run.local.path, config.remote(for: run.f) + run.f.path,
+        let args = ["bisync", run.local.path, run.cfg.remote(for: run.f) + run.f.path,
                     "--workdir", run.work.path, "--filters-file", run.filters.path,
                     "--create-empty-src-dirs", "--compare", "size,modtime",
-                    "--resilient", "--recover", "--max-lock", "10m",
+                    // After a crash or a power cut bisync refuses to run until its old lock expires. Two
+                    // minutes is the least it takes; it renews the lock every minute while it runs.
+                    "--resilient", "--recover", "--max-lock", "2m",
                     "--conflict-resolve", "newer", "--conflict-loser", "num",
                     // Safety abort when more than 25% of a side's files would be deleted (rclone's
                     // default is 50%): it ends as "too many deletes", a .bigDeletion the user decides.
                     "--max-delete", "25",
-                    "--transfers", String(config.syncTransfers), "--checkers", String(config.syncCheckers),
-                    "--color", "NEVER", "--log-level", level,
+                    "--transfers", String(run.cfg.syncTransfers), "--checkers", String(run.cfg.syncCheckers),
+                    "--color", "NEVER", "--log-level", "INFO",
                     "--stats", "2s", "--stats-log-level", "NOTICE",   // progress for the menu (StatsFilter)
-                    "--stats-file-name-length", "0"] + config.bwLimitArgs + extra   // whole file names in the Transferring: lines
+                    "--stats-file-name-length", "0",   // whole file names in the Transferring: lines
+                    "--partial-suffix", Partials.suffix] + run.cfg.bwLimitArgs + extra
+        let fm = FileManager.default
+        let unfinished = run.work.appendingPathComponent("running")
+        if fm.fileExists(atPath: unfinished.path) {   // the last run failed, was ended, or the Mac went down
+            let local = run.local
+            let n = await Task.detached { Partials.remove(in: local) }.value
+            if n > 0 { Log.line("\(run.f.path): removed \(n) half-downloaded file(s) that a sync left when it was cut off") }
+        }
+        fm.createFile(atPath: unfinished.path, contents: nil)
         let log = Log.url("sync-\(run.f.stateName).log")
         Log.append("\n=== \(Date()) \(kind) of \(run.f.path)\n", to: log)
         let changes = ChangeCollector()   // fed off the main thread, line by line
-        let r = await runTracked(config.rclone, args, log: log, key: run.f.key, onLine: { changes.line($0) })
+        let r = await runTracked(run.cfg.rclone, args, log: log, key: run.f.key, onLine: { changes.line($0) })
         transfers[run.f.key] = nil
         transferRun[run.f.key] = nil   // a block of this run still on its way is dropped
+        if r.stopped, r.status != 0 {
+            // Stopped by this app and gone: a lock it left would hold up the next sync for nothing.
+            let locks = ((try? fm.contentsOfDirectory(atPath: run.work.path)) ?? []).filter { $0.hasSuffix(".lck") }
+            for n in locks { try? fm.removeItem(at: run.work.appendingPathComponent(n)) }
+            if !locks.isEmpty { Pending.restoreGoodListings(run.work) }   // killed, not stopped by itself
+        }
+        if r.status == 0 { try? fm.removeItem(at: unfinished) }   // else rclone may have been ended before it could clean up
         let (wrote, over) = changes.localWrites()
         live.ownWrites(run.f.key, wrote, unknown: over || kind != "sync")   // live sync: the run's own writes
         if r.status == 0 {
@@ -1219,7 +1288,7 @@ final class AppModel: ObservableObject {
         return r
     }
 
-    private func addChanges(_ add: [Change]) {
+    func addChanges(_ add: [Change]) {
         guard !add.isEmpty else { return }
         recentChanges = Array((recentChanges + add).suffix(Changes.max))
         Changes.save(recentChanges, to: changesURL)
@@ -1298,7 +1367,7 @@ final class AppModel: ObservableObject {
                 catch { Log.line("couldn't check \(where_) for an existing link: \(error.localizedDescription)") }
                 var link: String?
                 if let ex = existing {
-                    switch SharesAPI.askExisting(for: name, ex) {
+                    switch await dialog({ SharesAPI.askExisting(for: name, ex) }) {
                     case .copyExisting: link = ex.url
                     case .makeNew: break
                     case .cancel: return
@@ -1310,7 +1379,8 @@ final class AppModel: ObservableObject {
                     var preset: SharesAPI.Options?
                     var needPassword = false
                     while link == nil {
-                        guard let o = SharesAPI.askOptions(for: name, preset: preset, passwordRequired: needPassword) else { return }
+                        let (kept, required) = (preset, needPassword)
+                        guard let o = await dialog({ SharesAPI.askOptions(for: name, preset: kept, passwordRequired: required) }) else { return }
                         do {
                             link = try await SharesAPI.createLink(id: id, serverURL: server, token: token, o)
                         } catch is SharesAPI.PasswordRequired where !(needPassword && !o.password.isEmpty) {
@@ -1338,7 +1408,10 @@ final class AppModel: ObservableObject {
         try? fm.removeItem(at: stateFile(run.f, ".needs-repair"))
         try? fm.removeItem(at: stateFile(run.f, ".drift-parked"))
         try? fm.removeItem(at: stateFile(run.f, ".filters-upgraded"))
-        try? config.serverIdentity(for: run.f).write(to: run.serverFile, atomically: true, encoding: .utf8)
+        try? run.cfg.serverIdentity(for: run.f).write(to: run.serverFile, atomically: true, encoding: .utf8)
+        Pending.keepGoodListings(run.work)
+        Pending.noteEmpty(run.work)   // before local.txt, which says that this note can be trusted
+        try? run.local.path.write(to: run.work.appendingPathComponent(Pending.localPathFile), atomically: true, encoding: .utf8)
         status[run.f.key]?.state = .ok
         status[run.f.key]?.quiet = false
         failStreak[run.f.key] = nil
@@ -1475,11 +1548,15 @@ final class AppModel: ObservableObject {
             } else {
                 status[f.key]?.state = .skipped("interrupted; continues with the next sync")
             }
+        case .locked:
+            status[f.key]?.state = .skipped("the last sync was cut off; it continues in a few minutes")
+        case .emptySide:
+            status[f.key]?.state = .failed(res.side == "Path1" ? Self.missingLocalText(f.displayName) : Self.missingRemoteText)
         case .bigChange:
             // An emptied copy isn't a deletion the user made: never offer to apply it to the other side.
             if res.side != "Path2", localMissingOrEmpty(run.local) {
                 status[f.key]?.state = .failed(Self.missingLocalText(f.displayName))
-            } else if res.side != "Path1", let why = await remoteProblem(f) {
+            } else if res.side != "Path1", let why = await remoteProblem(run) {
                 status[f.key]?.state = .failed(why)
             } else {
                 blockGen[f.key, default: 0] += 1
@@ -1488,7 +1565,7 @@ final class AppModel: ObservableObject {
         case .filtersChanged:
             markNeedsRepair(f, "the excludes changed, so the sync history must start over; choose Repair")
         case .needsResync:
-            if out.contains("directory not found"), let why = await remoteProblem(f) {
+            if out.contains("directory not found"), let why = await remoteProblem(run) {
                 status[f.key]?.state = .failed(why)
             } else {
                 markNeedsRepair(f, "sync history is out of date")
@@ -1496,7 +1573,7 @@ final class AppModel: ObservableObject {
         case .drift:
             parkDrift(f, AutoMerge.driftReason(res.path, "choose Repair when it's quiet"))
         case .failed:
-            if out.contains("directory not found"), let why = await remoteProblem(f) {
+            if out.contains("directory not found"), let why = await remoteProblem(run) {
                 status[f.key]?.state = .failed(why)
             } else if Self.transientNetwork(out) {
                 status[f.key]?.state = .failed(Self.networkText)
@@ -1511,11 +1588,14 @@ final class AppModel: ObservableObject {
     /// override must not be offered, or it would empty this Mac's copy too.
     /// Fails closed: a check that can't be made (a 502, a timeout) counts as a problem too, with
     /// its own text, so nothing is ever applied to a side that couldn't be looked at.
-    private func remoteProblem(_ f: KeptFolder) async -> String? {
-        let r = await Shell.run(config.rclone, ["lsf", "--max-depth", "1", "--exclude", ".DS_Store", "--color", "NEVER",
-                                                config.remote(for: f) + f.path], timeout: 60)
+    private func remoteProblem(_ run: FolderRun) async -> String? {
+        let f = run.f
+        // Standard output only: rclone's notices ("Config file … not found - using defaults") would
+        // make an empty folder look like it holds something.
+        let r = await Shell.run(run.cfg.rclone, ["lsf", "--max-depth", "1", "--exclude", ".DS_Store", "--color", "NEVER",
+                                                 run.cfg.remote(for: f) + f.path], timeout: 60, outputOnly: true)
         if r.status != 0 {
-            if r.output.contains("directory not found") || r.output.contains("not found") { return Self.missingRemoteText }
+            if r.status == 3 { return Self.missingRemoteText }   // rclone's "directory not found"
             Log.line("\(f.path): couldn't check the folder in OpenCloud (\(r.status)); not going on")
             return Self.remoteUncheckedText
         }
@@ -1534,7 +1614,7 @@ final class AppModel: ObservableObject {
         let progress = RunProgress()
         let runID = UUID()
         transferRun[key] = runID
-        let result: Shell.Result = await withCheckedContinuation { cont in
+        var result: Shell.Result = await withCheckedContinuation { cont in
             let p = Process()
             p.executableURL = URL(fileURLWithPath: exe)
             p.arguments = args
@@ -1545,7 +1625,7 @@ final class AppModel: ObservableObject {
             let buffer = OutputBuffer(headMax: 64 << 10, tailMax: 512 << 10)
             let logStream = LogStream(log)
             let stats = StatsFilter(into: buffer, log: logStream, folder: key, onLine: { line in
-                progress.touch()
+                if StatsFilter.isProgress(line) { progress.touch() }
                 onLine?(line)
             }, onTransfers: { list in
                 Task { @MainActor in
@@ -1558,20 +1638,18 @@ final class AppModel: ObservableObject {
                     if self.activeFiles[key] != nil, self.activeFiles[key] != n { self.activeFiles[key] = n }
                 }
             }
-            pipe.fileHandleForReading.readabilityHandler = { h in
-                let d = h.availableData
-                if !d.isEmpty { stats.feed(d) }
-            }
-            p.terminationHandler = { proc in
-                pipe.fileHandleForReading.readabilityHandler = nil
-                stats.feed(pipe.fileHandleForReading.readDataToEndOfFile())
-                stats.flush()
-                logStream.close()
-                cont.resume(returning: Shell.Result(status: timedOut.value ? 124 : proc.terminationStatus,
-                                                    output: buffer.string))
-            }
+            let all = DispatchGroup()   // rclone's exit and the end of its output
+            all.enter()
+            p.terminationHandler = { _ in all.leave() }
             do {
                 try p.run()
+                Shell.read(pipe, all) { stats.feed($0) }
+                all.notify(queue: .global()) {
+                    stats.flush()
+                    logStream.close()
+                    cont.resume(returning: Shell.Result(status: timedOut.value ? 124 : p.terminationStatus,
+                                                        output: buffer.string))
+                }
                 tracked = p
                 procs[ObjectIdentifier(p)] = p
                 let started = Date()
@@ -1589,9 +1667,12 @@ final class AppModel: ObservableObject {
                 }
                 watch()
             } catch {
+                all.leave()
+                logStream.close()
                 cont.resume(returning: Shell.Result(status: -1, output: "\(error)"))
             }
         }
+        if let p = tracked { result.stopped = Self.wasStopped(p) }
         return result
     }
 
@@ -1599,6 +1680,14 @@ final class AppModel: ObservableObject {
     /// skipping bisync's cleanup, so Stop Current Sync, the watchdog and Quit never send another.
     nonisolated private static let stopLock = NSLock()
     nonisolated(unsafe) private static var stopping = Set<ObjectIdentifier>()
+    /// Those this app stopped, until their run has ended: it was cut off, whatever rclone wrote.
+    nonisolated(unsafe) private static var stopped = Set<ObjectIdentifier>()
+
+    /// Asked once, when the process has ended.
+    nonisolated private static func wasStopped(_ p: Process) -> Bool {
+        stopLock.lock(); defer { stopLock.unlock() }
+        return stopped.remove(ObjectIdentifier(p)) != nil
+    }
 
     /// Grace after SIGINT before SIGTERM: rclone gives bisync up to 90 s to finish and save its
     /// state after an interrupt.
@@ -1612,6 +1701,7 @@ final class AppModel: ObservableObject {
         let id = ObjectIdentifier(p)
         stopLock.lock()
         let first = stopping.insert(id).inserted
+        if first { stopped.insert(id) }
         stopLock.unlock()
         guard first else { return }
         let done = { stopLock.lock(); stopping.remove(id); stopLock.unlock() }
@@ -1626,15 +1716,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private static let stoppingText = "Stopping the sync…"
+
     /// The menu's Stop Current Sync: the running syncs stop cleanly (each finishes its current
-    /// file and saves its state; the next sync carries on from there). Folders waiting to sync
-    /// wait for the next interval or change.
+    /// file and saves its state; the next sync carries on from there). Folders with a change
+    /// that waited for it are tried again after the usual gap, the others at the next interval.
     func stopCurrentSync() {
         let ps = Array(procs.values)
         guard !ps.isEmpty else { return }
+        let waiting = queuedKeys.union(work.filter(\.prio).map(\.key)).filter { running[$0] == nil }
         work = []; queuedKeys = []
+        live.notStarted(Array(waiting))
         Log.line("stopping \(ps.count) running sync(s) from the menu")
-        lastMessage = "Stopping the sync…"
+        lastMessage = Self.stoppingText
         for p in ps { Self.stopProcess(p) }
     }
 
@@ -1679,23 +1773,27 @@ final class AppModel: ObservableObject {
             lastMessage = nil
             var keep = false
             if let p = found, p.count > 0 {
-                let a = NSAlert()
-                a.messageText = "Repair “\(f.displayName)”?"
-                a.informativeText = "\(intro)\n\n\(p.text). Keep them deleted? Their other copies are moved to the backups first, then the folder is merged.\(changed)"
-                a.alertStyle = .warning
-                a.addButton(withTitle: "Keep Them Deleted")
-                a.addButton(withTitle: "Let Them Come Back")
-                a.addButton(withTitle: "Cancel")
-                NSApp.activate(ignoringOtherApps: true)
-                switch a.runModal() {
-                case .alertFirstButtonReturn: keep = true
-                case .alertSecondButtonReturn: keep = false
-                default: return
+                let answer: Bool? = await dialog {
+                    let a = NSAlert()
+                    a.messageText = "Repair “\(f.displayName)”?"
+                    a.informativeText = "\(intro)\n\n\(p.text). Keep them deleted? Their other copies are moved to the backups first, then the folder is merged.\(changed)"
+                    a.alertStyle = .warning
+                    a.addButton(withTitle: "Keep Them Deleted")
+                    a.addButton(withTitle: "Let Them Come Back")
+                    a.addButton(withTitle: "Cancel")
+                    NSApp.activate(ignoringOtherApps: true)
+                    switch a.runModal() {
+                    case .alertFirstButtonReturn: return true
+                    case .alertSecondButtonReturn: return false
+                    default: return nil
+                    }
                 }
+                guard let answer else { return }
+                keep = answer
             } else {
                 let note = found != nil ? "No deleted files will come back."
                     : "Couldn't check for deleted files (\(why)): files deleted since the last good sync may come back."
-                guard confirm("Repair “\(f.displayName)”?", "\(intro) \(note)\(changed)", button: "Repair") else { return }
+                guard await dialog({ self.confirm("Repair “\(f.displayName)”?", "\(intro) \(note)\(changed)", button: "Repair") }) else { return }
             }
             startRepair(f, keepDeleted: keep)
         }
@@ -1713,13 +1811,31 @@ final class AppModel: ObservableObject {
                 self.abortQueued("“\(cur.displayName)” no longer needs a repair.")
                 return
             }
-            try? FileManager.default.removeItem(at: self.stateFile(cur, ".needs-repair"))
-            // A repair the user chose also resets the daily automatic-merge allowance.
-            try? FileManager.default.removeItem(at: self.stateFile(cur, ".auto-merge"))
-            try? FileManager.default.removeItem(at: self.stateFile(cur, ".drift-parked"))
+            // The folder stays marked until the merge is done (succeeded clears the mark). If the
+            // repair can't finish (no connection, a quit, a crash), a plain sync must not carry on:
+            // it could merge on its own and bring back what the user chose to keep deleted.
             self.repairKeep[cur.key] = keepDeleted
-            await self.syncFolder(cur, mode: .repair)
+            if await self.syncFolder(cur, mode: .repair) {
+                // A repair the user chose also resets the daily automatic-merge allowance.
+                try? FileManager.default.removeItem(at: self.stateFile(cur, ".auto-merge"))
+            } else {
+                self.repairUnfinished(cur)
+            }
         }
+    }
+
+    /// A Repair didn't finish: the folder waits for Repair again, and the message says why it stopped.
+    private func repairUnfinished(_ f: KeptFolder) {
+        repairKeep[f.key] = nil   // the choice was for this try
+        var why = ""
+        switch status[f.key]?.state {
+        case .failed(let w)?, .skipped(let w)?: why = w
+        default: break
+        }
+        if let r = needsRepairReason(f) { status[f.key]?.state = .needsRepair(r) }
+        for s in ["; will retry", "; continues with the next sync"] { why = why.replacingOccurrences(of: s, with: "") }
+        guard !why.isEmpty, !quitting else { return }
+        lastMessage = "Couldn't finish repairing “\(f.displayName)” (\(why)); choose Repair again"
     }
 
     // MARK: - Deletions a merge would undo (Pending.swift)
@@ -1747,8 +1863,11 @@ final class AppModel: ObservableObject {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    private func pendingFor(_ f: KeptFolder, filters: URL) async throws -> PendingDeletions {
-        try await Pending.check(rclone: config.rclone, work: workDir(f), filters: filters,
+    private func pendingFor(_ f: KeptFolder, _ config: Config, filters: URL) async throws -> PendingDeletions {
+        if let why = Pending.historyProblem(work: workDir(f), identity: config.serverIdentity(for: f), local: config.localURL(f)) {
+            throw Pending.Failure.text(why)
+        }
+        return try await Pending.check(rclone: config.rclone, work: workDir(f), filters: filters,
                                 local: config.localURL(f), remote: config.remote(for: f) + f.path,
                                 checkers: config.syncCheckers)
     }
@@ -1760,20 +1879,20 @@ final class AppModel: ObservableObject {
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("ocb-filters-\(UUID().uuidString).txt")
         try filterText(f).write(to: tmp, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tmp) }
-        let p = try await pendingFor(f, filters: tmp)
+        let p = try await pendingFor(f, config, filters: tmp)
         delSeen[f.key] = p
         return p
     }
 
     private func keepDeletions(_ run: FolderRun) async throws {
         guard let seen = delSeen.removeValue(forKey: run.f.key) else { throw Pending.Failure.text("no check to go by") }
-        let p = Pending.approvedOnly(try await pendingFor(run.f, filters: run.filters), seen: seen)
+        let p = Pending.approvedOnly(try await pendingFor(run.f, run.cfg, filters: run.filters), seen: seen)
         guard p.count > 0 || !p.localDirs.isEmpty || !p.remoteDirs.isEmpty else { return }
         let stamp = Backups.stamp() + "-deleted"
-        try await Pending.apply(p, rclone: config.rclone, work: run.work, local: run.local,
-                                remote: config.remote(for: run.f) + run.f.path,
-                                localBackup: Backups.localDir(config.stateURL, run.f.stateName, stamp),
-                                remoteBackup: Backups.remoteDir(config.remote(for: run.f), run.f.stateName, stamp))
+        try await Pending.apply(p, rclone: run.cfg.rclone, work: run.work, local: run.local,
+                                remote: run.cfg.remote(for: run.f) + run.f.path,
+                                localBackup: Backups.localDir(run.cfg.stateURL, run.f.stateName, stamp),
+                                remoteBackup: Backups.remoteDir(run.cfg.remote(for: run.f), run.f.stateName, stamp))
         Log.line("\(run.f.path): carried \(p.count) deletion(s) across before the merge (copies in the \(stamp) backups)")
     }
 
@@ -1797,7 +1916,7 @@ final class AppModel: ObservableObject {
         let f = run.f
         let fm = FileManager.default
         let p: PendingDeletions
-        do { p = try await pendingFor(f, filters: run.filters) } catch {
+        do { p = try await pendingFor(f, run.cfg, filters: run.filters) } catch {
             Log.line("\(f.path): parked after an excludes change; can't check for deletions (\(error.localizedDescription)); waiting for Repair")
             status[f.key]?.state = .needsRepair(reason)
             return false
@@ -1808,16 +1927,10 @@ final class AppModel: ObservableObject {
             return false
         }
         Log.line("\(f.path): parked after an excludes change; no deletions pending, merging")
+        fm.createFile(atPath: stateFile(f, ".filters-upgraded").path, contents: nil)   // if it is cut off, the next sync goes on
         try? fm.removeItem(at: stateFile(f, ".needs-repair"))
         try? fm.removeItem(at: stateFile(f, ".drift-parked"))
-        if await filtersUpgradeMerge(run) { return true }
-        if !fm.fileExists(atPath: stateFile(f, ".needs-repair").path), !fm.fileExists(atPath: stateFile(f, ".filters-upgraded").path) {
-            // The merge failed and won't be tried again by itself: back to waiting for Repair,
-            // without checking again for this park.
-            markNeedsRepair(f, reason)
-            exclTried[f.key] = (try? fm.attributesOfItem(atPath: stateFile(f, ".needs-repair").path))?[.modificationDate] as? Date
-        }
-        return false
+        return await filtersUpgradeMerge(run)
     }
 
     /// Only while the folder is blocked for that reason, never when the server copy is missing.
@@ -1933,7 +2046,8 @@ final class AppModel: ObservableObject {
               let size = await KeepSize.fetch(davURL, token: token) else { return true }
         let free = KeepSize.free(at: config.localRootURL)
         guard KeepSize.needsConfirm(size: size, free: free) else { return true }
-        return confirmRisky("Keep this folder?", KeepSize.message(name: folder.space.map { "\(folder.path) in \($0.name)" } ?? folder.path, size: size, free: free), button: "Keep Anyway")
+        let text = KeepSize.message(name: folder.space.map { "\(folder.path) in \($0.name)" } ?? folder.path, size: size, free: free)
+        return await dialog { self.confirmRisky("Keep this folder?", text, button: "Keep Anyway") }
     }
 
     /// Adds a kept folder (checked against the others in its space and on this Mac), saves the
@@ -1952,7 +2066,7 @@ final class AppModel: ObservableObject {
         var c = config
         c.kept.append(folder)
         if let e = c.validationError() { return e.prefix(1).uppercased() + e.dropFirst() + "." }
-        do { try c.write() } catch { return "Couldn't save the settings: \(error.localizedDescription)" }
+        do { try c.write(base: config) } catch { return "Couldn't save the settings: \(error.localizedDescription)" }
         config = c
         refreshStatusEntries()
         if config.paused {
@@ -1988,7 +2102,6 @@ final class AppModel: ObservableObject {
             // The personal space gets the same check as a space (browser sign-in only: the token is
             // the sign-in's). A missing folder is refused here instead of failing at the first sync.
             if config.isOIDC {
-                let personal = Space(id: "", name: "OpenCloud", type: "personal", davPath: config.davPath)
                 do {
                     let token = try await Auth.accessToken(serverURL: server)
                     // The same base rclone uses: the full server URL (keeping a path prefix) plus davPath.
@@ -2043,9 +2156,11 @@ final class AppModel: ObservableObject {
         guard let cur = config.kept.first(where: { $0.key == f.key }) else { return .failed("That folder isn't kept any more.") }
         if SubfolderRules.apply(cur.extraFilters, changes) == cur.extraFilters { return .saved }
         let off = changes.contains { !$0.value }
-        guard confirm("Change which subfolders of “\(f.displayName)” sync?",
-                      (off ? "Unchecked folders stop syncing. " : "") + Self.filtersChangeText("“\(f.displayName)”"),
-                      button: "Change Subfolders") else { return .cancelled }
+        guard await dialog({
+            self.confirm("Change which subfolders of “\(f.displayName)” sync?",
+                         (off ? "Unchecked folders stop syncing. " : "") + Self.filtersChangeText("“\(f.displayName)”"),
+                         button: "Change Subfolders")
+        }) else { return .cancelled }
         if let e = await updateConfig({ c in
             if let i = c.kept.firstIndex(where: { $0.key == f.key }) { c.kept[i].extraFilters = SubfolderRules.apply(c.kept[i].extraFilters, changes) }
         }) { return .failed(e) }
@@ -2064,7 +2179,20 @@ final class AppModel: ObservableObject {
         return .success(dirs.sorted { Config.foldKey($0) < Config.foldKey($1) })
     }
 
-    /// Final sync, then moves the local copy to the Trash and stops syncing it.
+    /// The folder waits for something only the user can settle (Repair, a large deletion, a side
+    /// that is missing or empty): no sync can finish before that.
+    private func cantSyncFirst(_ f: KeptFolder) -> Bool {
+        if needsRepairReason(f) != nil { return true }
+        switch status[f.key]?.state {
+        case .bigDeletion?, .needsRepair?: return true
+        case .failed(let why)?: return why == Self.missingRemoteText || why == Self.missingLocalText(f.displayName)
+        default: return false
+        }
+    }
+
+    /// Final sync, then moves the local copy to the Trash and stops syncing it. If the folder
+    /// can't sync until the user settles something, it just stops being kept and its copy stays
+    /// where it is: its changes may exist only there.
     func stopKeeping(_ f: KeptFolder) {
         if let m = settingsBrokenMessage { alert("Can't change the settings", m); return }
         guard !exclOn, exclQ.isEmpty else { alert("Another action is waiting", "Try again when it finishes."); return }
@@ -2072,10 +2200,11 @@ final class AppModel: ObservableObject {
             let local = config.localURL(f)
             // This Mac's copy is gone or empty (an unplugged disk, say): nothing to upload or to
             // move to the Trash, so it just stops being kept. A final sync would only fail.
-            let gone = localMissingOrEmpty(local)
             var text: String
-            if gone {
+            if localMissingOrEmpty(local) {
                 text = "The copy on this Mac is missing or empty, so there is nothing to sync or move to the Trash. OpenCloud Bar just stops keeping it here. The folder stays in OpenCloud and in the OpenCloud drive."
+            } else if cantSyncFirst(f) {
+                text = "It can't be synced first, so the copy on this Mac stays where it is: \(local.path). OpenCloud Bar just stops keeping it here."
             } else {
                 text = "Your changes are synced to OpenCloud first. Then the copy on this Mac is moved to the Trash. The folder stays in OpenCloud and in the OpenCloud drive."
                 if let n = await countUnsyncedFiles(f), n > 0 {
@@ -2085,36 +2214,52 @@ final class AppModel: ObservableObject {
                     text += "\n\nSubfolders you unchecked are in OpenCloud as they were; their old copy on this Mac goes to the Trash with the folder."
                 }
             }
-            guard confirm("Stop keeping “\(f.displayName)” on this Mac?", text, button: "Stop Keeping") else { return }
+            let question = text
+            guard await dialog({ self.confirm("Stop keeping “\(f.displayName)” on this Mac?", question, button: "Stop Keeping") }) else { return }
             _ = exclusive { [self] in
                 let fm = FileManager.default
-                if gone, localMissingOrEmpty(local) {
+                // It may have waited: look the folder up again. Gone: Stop Keeping was chosen twice.
+                guard let f = self.config.kept.first(where: { $0.key == f.key }) else { return }
+                let local = self.config.localURL(f)
+                let nothingHere = localMissingOrEmpty(local)
+                var stays = false
+                if nothingHere {
                     Log.line("\(f.path): local copy is missing or empty; stopped keeping it without a final sync")
-                } else {
-                    guard await self.syncFolder(f, mode: .normal) else {
+                } else if !(await self.syncFolder(f, mode: .normal)) {
+                    guard self.cantSyncFirst(f) else {
                         self.alert("Couldn't sync “\(f.displayName)”", "Nothing was removed. Check the sync log and try again.")
                         return
                     }
-                    do { try fm.trashItem(at: local, resultingItemURL: nil) } catch {
-                        self.alert("Couldn't move it to the Trash", error.localizedDescription)
-                        return
-                    }
+                    stays = true
+                    Log.line("\(f.path): couldn't be synced first; stopped keeping it, its files stay at \(local.path)")
                 }
-                try? fm.removeItem(at: self.workDir(f))
-                self.live.remoteForget(f.key)   // before .server-etag goes: a late check doesn't write it
-                for s in [".initialised", ".needs-repair", ".auto-merge", ".drift-parked", ".filters-upgraded", ".conflicts.json", ".server-etag"] { try? fm.removeItem(at: self.stateFile(f, s)) }
-                try? fm.removeItem(at: self.config.stateURL.appendingPathComponent("filters-\(f.stateName).txt"))
+                // The settings first: if they can't be saved nothing has changed, and a folder
+                // whose copy is already in the Trash is never still kept.
                 var c = self.config
                 c.kept.removeAll { $0.key == f.key }
-                do { try c.write() } catch {
+                do { try c.write(base: self.config) } catch {
                     self.alert("Couldn't save the settings", error.localizedDescription)
                     return
                 }
                 self.config = c
+                try? fm.removeItem(at: self.workDir(f))
+                self.live.remoteForget(f.key)   // before .server-etag goes: a late check doesn't write it
+                for s in [".initialised", ".needs-repair", ".auto-merge", ".drift-parked", ".filters-upgraded", ".conflicts.json", ".server-etag"] { try? fm.removeItem(at: self.stateFile(f, s)) }
+                for s in ["", ".md5"] { try? fm.removeItem(at: self.config.stateURL.appendingPathComponent("filters-\(f.stateName).txt\(s)")) }
                 self.refreshStatusEntries()
                 self.saveLastSuccess()
                 self.recentChanges.removeAll { $0.folder == f.key }
                 Changes.save(self.recentChanges, to: self.changesURL)
+                if stays {
+                    self.lastMessage = "Stopped keeping “\(f.displayName)”; its files stay at \(local.path), because they couldn't be synced first"
+                    return
+                }
+                if !nothingHere {
+                    do { try fm.trashItem(at: local, resultingItemURL: nil) } catch {
+                        self.alert("Stopped keeping “\(f.displayName)”, but couldn't move its copy to the Trash", error.localizedDescription)
+                        return
+                    }
+                }
                 self.lastMessage = "“\(f.displayName)” is now only in OpenCloud"
             }
         }
@@ -2279,7 +2424,7 @@ final class AppModel: ObservableObject {
     func setPaused(_ paused: Bool, until: Date? = nil, automatic: Bool = false) {
         Task {
             defer { resumingPause = false }
-            let stamp = paused ? until.map { ISO8601DateFormatter().string(from: $0) } : nil
+            let stamp = paused ? until.map(ISOTime.string) : nil
             if let e = await updateConfig({ $0.paused = paused; $0.pausedUntil = stamp }) {
                 if automatic {
                     resumeRetryAt = Date().addingTimeInterval(Self.resumeRetryDelay)
@@ -2337,8 +2482,10 @@ final class AppModel: ObservableObject {
         if let e = s.error {
             alert("Couldn't check for updates", e)
         } else if s.available, let v = s.latest {
-            if confirm("OpenCloud Bar \(v) is available", "You have \(Updates.running). Open the release page to download it?",
-                       button: "Open Release Page") { openRelease() }
+            if await dialog({
+                self.confirm("OpenCloud Bar \(v) is available", "You have \(Updates.running). Open the release page to download it?",
+                             button: "Open Release Page")
+            }) { openRelease() }
         } else if Updates.isDevBuild {
             alert("Development build", "This is a development build (\(Updates.running)), so it isn't compared with releases. The latest release is \(s.latest ?? "unknown").")
         } else {
@@ -2403,7 +2550,7 @@ final class AppModel: ObservableObject {
         if syncing && (reconnect || commonChanged || c.kept.contains { changedKeys.contains($0.key) && folderBusy($0) }) {
             return "A sync is running. Try again when it finishes."
         }
-        do { try c.write() } catch { return "Couldn't save the settings: \(error.localizedDescription)" }
+        do { try c.write(base: old) } catch { return "Couldn't save the settings: \(error.localizedDescription)" }
 
         if c.serverURL != old.serverURL {
             resetAuthBackoff()
@@ -2507,9 +2654,19 @@ final class AppModel: ObservableObject {
         setupWindow?.show()
     }
 
+    /// Signed in while a sync ran: applied when it ends (runsIdle). No folder starts before that.
+    private var setupWaiting: String?
+
     /// Called by the set-up window after a successful sign-in.
     func finishSetup(username: String) {
         setupWindow = nil
+        guard !syncing else {
+            setupWaiting = username
+            // With another server or account the running syncs have lost their sign-in: stop them.
+            if Config.load().0.serverIdentity != config.serverIdentity { for p in procs.values { Self.stopProcess(p) } }
+            lastMessage = "Signed in as \(username); it takes effect when the running sync finishes"
+            return
+        }
         applyLoadedConfig(message: "Signed in as \(username). Choose a folder to keep on this Mac.")
         // Nothing is kept yet and the drive may not be up: open the picker, which doesn't need it.
         if config.kept.isEmpty { showFolderPicker() }
@@ -2536,12 +2693,16 @@ final class AppModel: ObservableObject {
         case .some(0):
             return true
         case .some(let n):
-            return confirmRisky("Files are still uploading",
-                                "\(n) file(s) written to the OpenCloud drive haven't finished uploading. \(later)", button: action)
+            return await dialog {
+                self.confirmRisky("Files are still uploading",
+                                  "\(n) file(s) written to the OpenCloud drive haven't finished uploading. \(later)", button: action)
+            }
         case .none:
-            return confirmRisky("Uploads couldn't be checked",
-                                "OpenCloud Bar couldn't check whether files written to the OpenCloud drive have finished uploading. Anything not uploaded yet: \(later.prefix(1).lowercased() + later.dropFirst())",
-                                button: action)
+            return await dialog {
+                self.confirmRisky("Uploads couldn't be checked",
+                                  "OpenCloud Bar couldn't check whether files written to the OpenCloud drive have finished uploading. Anything not uploaded yet: \(later.prefix(1).lowercased() + later.dropFirst())",
+                                  button: action)
+            }
         }
     }
 
@@ -2549,11 +2710,11 @@ final class AppModel: ObservableObject {
     /// `mountedAt`: where the running drive is mounted, when the settings just moved it.
     private func restartConnection(mountedAt: URL? = nil) {
         let m = mount
-        let path = (mountedAt ?? config.mountURL).path
+        let at = mountedAt ?? config.mountURL
         unmountRequested = true
         Task {
             if let m, m.isRunning {
-                _ = await Shell.run("/usr/sbin/diskutil", ["unmount", path], timeout: 30)
+                if Shell.isDriveMount(at) { _ = await Shell.run("/usr/sbin/diskutil", ["unmount", at.path], timeout: 30) }
                 m.terminate()
             }
             await stopTunnel()
@@ -2589,7 +2750,9 @@ final class AppModel: ObservableObject {
             for p in ps where p.isRunning { kill(p.processIdentifier, SIGKILL) }
             if let m = mount {
                 unmountRequested = true
-                _ = await Shell.run("/usr/sbin/diskutil", ["unmount", config.mountURL.path], timeout: 20)
+                if Shell.isDriveMount(config.mountURL) {
+                    _ = await Shell.run("/usr/sbin/diskutil", ["unmount", config.mountURL.path], timeout: 20)
+                }
                 if m.isRunning { m.terminate() }   // rclone serve nfs doesn't stop by itself on unmount
                 for _ in 0..<50 where m.isRunning { try? await Task.sleep(nanoseconds: 100_000_000) }
                 if m.isRunning {
@@ -2605,12 +2768,26 @@ final class AppModel: ObservableObject {
 
     // MARK: - Dialogs
 
+    /// Shows a message. It doesn't wait for the answer (see `dialog`).
     func alert(_ title: String, _ text: String) {
-        let a = NSAlert()
-        a.messageText = title
-        a.informativeText = text
-        NSApp.activate(ignoringOtherApps: true)
-        a.runModal()
+        RunLoop.main.perform(inModes: [.common]) {
+            MainActor.assumeIsolated {
+                let a = NSAlert()
+                a.messageText = title
+                a.informativeText = text
+                NSApp.activate(ignoringOtherApps: true)
+                a.runModal()
+            }
+        }
+    }
+
+    /// Shows a dialog from a task and waits for its answer. It runs from the run loop: a modal
+    /// dialog opened inside a main-actor task holds up every other one (syncs that should start,
+    /// the status) until it is closed.
+    func dialog<T: Sendable>(_ body: @escaping @MainActor @Sendable () -> T) async -> T {
+        await withCheckedContinuation { cont in
+            RunLoop.main.perform(inModes: [.common]) { cont.resume(returning: MainActor.assumeIsolated { body() }) }
+        }
     }
 
     /// Like confirm, but Cancel is the default button (Return doesn't take the risky choice).

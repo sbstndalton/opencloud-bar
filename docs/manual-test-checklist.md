@@ -41,8 +41,13 @@ Run this on a clean Windows 11 machine and a clean Ubuntu (desktop, with a tray 
 - [ ] **Restore** it. It returns to the server and, after a sync, to the local folder.
 
 ## Stop Keeping
-- [ ] **Stop Keeping** a folder. It stops syncing; the local files stay, and the server's files stay.
+- [ ] **Stop Keeping** a folder. It stops syncing; the local copy goes to the trash (Windows: "Removed by OpenCloud Bar"), and the server's files stay.
 - [ ] Keep it again from the same place. It syncs without duplicating files.
+
+## Stop Current Sync
+- [ ] Put a few hundred MB into a kept folder and choose **Stop Current Sync** while it uploads. The folder says "interrupted".
+- [ ] **Sync Now.** It finishes, without a Repair and without extra files on either side.
+- [ ] Quit during a big download, start the app again. The same, and no `.ocb-part` files are left.
 
 ## Start at sign-in
 - [ ] Settings ▸ General ▸ turn on **Start at sign-in**. **Windows:** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` has `OpenCloud Bar`. **Ubuntu:** `~/.config/autostart/opencloud-bar.desktop` exists.

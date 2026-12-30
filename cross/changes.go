@@ -29,6 +29,9 @@ import (
 // (first sync, Repair, automatic merge) copies in bulk: it is one summary line instead, and so
 // is a sync that changed more than bulkChanges files.
 
+// kindEmptyBefore is the merge of a folder that was empty on both sides until now.
+const kindEmptyBefore = "merge (it was empty)"
+
 const (
 	maxChanges  = 500
 	bulkChanges = 200
@@ -162,11 +165,14 @@ func (c *changeCollector) result(kind string, f KeptFolder, now time.Time) []Cha
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if kind != "sync" {
+		if kind == kindEmptyBefore && c.copied == 0 {
+			return nil // still empty: nothing to tell, every interval
+		}
 		what := "Merge"
 		switch {
 		case strings.Contains(kind, "repair"):
 			what = "Repair"
-		case strings.Contains(kind, "first sync"):
+		case strings.Contains(kind, "first sync"), kind == kindEmptyBefore:
 			what = "First sync"
 		case strings.Contains(kind, "excludes"):
 			what = "Sync after the excludes changed"
@@ -350,15 +356,9 @@ func (e *Engine) itemLocal(key, rel string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("%q isn't a kept folder", key)
 	}
-	p := e.config().Local(f)
-	for _, part := range strings.Split(rel, "/") {
-		if part == "" {
-			continue
-		}
-		if part == "." || part == ".." || hasControl(part) || strings.ContainsAny(part, `\:`) {
-			return "", fmt.Errorf("not a path in the folder")
-		}
-		p = filepath.Join(p, part)
+	rel, err := cleanRel(rel)
+	if err != nil {
+		return "", err
 	}
-	return p, nil
+	return filepath.Join(e.config().Local(f), filepath.FromSlash(rel)), nil
 }

@@ -147,6 +147,7 @@ extension AppModel {
         guard warn > 0, let q else { return }
         let n = q.note(warn)
         Log.line("storage warning: \(q.text)")
+        addChanges([Change(time: Date(), folder: "", name: "OpenCloud Bar", path: "", action: "summary", text: n.title + ": " + n.body)])
         if config.notifications { notifier.show(n) }
     }
 }
