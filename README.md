@@ -61,7 +61,7 @@ The menu stays short however many folders you keep. It has:
 - a **Kept Folders (N)** submenu;
 - on the Mac, **Search OpenCloud…** (⌘F), **Copy Public Link…**, **File History…** and **Deleted Files…**;
 - **Transfers (N)…**, only while something is transferring (see [Transfers](#transfers));
-- **Sync Now**, **Pause Syncing** (a submenu: **For 1 Hour**, **Until Tomorrow**, **Until I Resume**; while paused it is **Resume Syncing**, and the status line says "Paused until 14:30") and **Settings…**;
+- **Sync Now**, **Pause Syncing** (a submenu: **For 1 Hour**, **Until Tomorrow**, **Until I Resume**; while paused it is **Resume Syncing**, and the status line says "Paused until 14:30"), **Stop Current Sync** while one runs (the next sync carries on from there) and **Settings…**;
 - **Check for Updates…**, **About OpenCloud Bar** and **Quit**.
 
 In **Kept Folders**, each folder shows its status or when it last synced. Folders that need attention are listed first and say why. On the Mac they open a submenu with the fix, for example **Repair**; on Windows and Linux, choosing one opens its settings. Choosing any other folder opens it.
@@ -88,7 +88,7 @@ Changing exclude rules (for one folder or for all) asks first. Each affected fol
 ### Command line (Windows and Linux)
 
 `opencloud-bar run` starts the app (`run --no-tray` on a server). Then control it with:
-- `status`, `sync [PATH]` (one kept folder), `pause [--for 1h]` (a length like `30m`, `1h` or `8h`, from a minute to 30 days, also for the settings page's timed pause; without it, until `resume`), `resume`;
+- `status`, `sync [PATH]` (one kept folder), `stop` (ends the running sync; the next one carries on), `pause [--for 1h]` (a length like `30m`, `1h` or `8h`, from a minute to 30 days, also for the settings page's timed pause; without it, until `resume`), `resume`;
 - `keep PATH [--local DIR] [--yes]` (PATH is relative to your OpenCloud space), `keep-drive PATH [--yes] [--dialogs]` (PATH is a folder inside the mounted OpenCloud drive; see [Keep a folder from Finder or Explorer](#keep-a-folder-from-finder-or-explorer)), `unkeep PATH`, `repair PATH`, `allow-delete PATH`;
 - `connect`, `eject`, `settings`, `check-updates`, `version`, `reload`, `quit`.
 
@@ -299,12 +299,12 @@ When a file changed on both sides between two syncs, the newer copy keeps its na
 - A merge can't carry a deletion across: a file deleted on one side since the last good sync comes back from the other. So **Repair** first compares the folder's last sync listings with both sides and says how many deleted files would come back. You can keep them deleted (their other copies are moved to the backups above, in a `<date and time>-deleted` folder, and then the folder is merged) or let them come back. Windows and Linux: `opencloud-bar repair PATH` then needs `--keep-deleted` or `--restore-deleted`.
 - A folder that waits for Repair because its excludes changed (a filters file edited by hand, or a folder parked by 2.7.1) is checked once by the next sync: if no deleted file would come back, it merges by itself.
 - An automatic merge happens at most once per folder a day; after that, the folder waits for you to choose **Repair**. Until then, each sync interval tries a plain sync, and if that works the folder needs no repair after all.
-- A sync stopped by Quit, sleep or a timeout resumes the next time without a repair.
-- If more than half a folder's files would be deleted, the sync stops and the folder offers **Allow Large Deletion…**.
+- A sync stopped by Stop Current Sync, Quit, sleep, a crash or a timeout goes on the next time without a repair, from the last good sync. What it had half downloaded (`name.<8 characters>.ocb-part`) is removed first.
+- If more than a quarter of a folder's files would be deleted, the sync stops and the folder offers **Allow Large Deletion…**.
   - The dialog says on which side the files were deleted.
   - That override is never offered when the copy on either side is missing or empty: for example the folder is gone from OpenCloud, or the disk with this computer's copy isn't connected. There, applying the "deletion" would empty the other copy. The folder says so instead: reconnect the disk, or choose **Stop Keeping**, which then just stops syncing it here (no final sync, nothing moved to the trash, the folder in OpenCloud stays as it is).
 - After upgrading to 1.0, each kept folder does one merge on its own (backed up as above, and not counted as the day's automatic merge), because the app added a line to its sync filters and rclone then insists on starting the sync history over. No Repair is needed.
-- **Stop Keeping** runs a final sync first, and only moves the local copy if that sync succeeds. It goes to the Trash (Mac and Linux), or to "Removed by OpenCloud Bar" in your user folder (Windows).
+- **Stop Keeping** runs a final sync first, and only moves the local copy if that sync succeeds. If the folder can't sync (it needs Repair, a large deletion is blocked, or it is gone in OpenCloud), it stops being kept and its files stay where they are. Otherwise the copy goes to the Trash (Mac and Linux), or to "Removed by OpenCloud Bar" in your user folder (Windows).
 - Eject, Quit and Sign Out wait for files written to the drive to finish uploading. If the app can't tell, they ask first. The Windows installer and uninstaller don't force it either: while files may still be uploading they stop and ask you to try again (or to quit from the tray). Only `opencloud-bar quit --force` / `logout --force` skip the check.
 - Ejecting the drive in Finder keeps it ejected until you choose **Connect Drive**. If rclone crashes, the drive is mounted again automatically.
 - **Why the Mac drive is a network drive:** Finder lists it under Locations as a server named `opencloud.localhost`, and Get Info says "Connected as: NFS". rclone serves your space over NFS on this Mac only (127.0.0.1, a free port each time) and macOS's own NFS client mounts it, so no FUSE or kernel extension is needed. A drive that looks like iCloud Drive needs Apple's File Provider, which only works in apps signed with a paid Apple developer account. Finder names the volume after the mount folder (`OpenCloud-Drive` by default).
