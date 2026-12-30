@@ -266,8 +266,43 @@ func lastLine(s string) string {
 	return s
 }
 
+// localPathFile, in the work folder, says which local folder the sync history is about.
+const localPathFile = "local.txt"
+
+// historyProblem says why the folder's listings can't be compared with both sides now: they are
+// from another server or account, or another local folder. Everything missing there would then
+// look deleted, and keeping it deleted would move the user's files away.
+func historyProblem(r folderRun) error {
+	if b, err := os.ReadFile(r.serverFile); err != nil || string(b) != r.cfg.ServerIdentityFor(r.f) {
+		return errors.New("the sync history is from another server or account")
+	}
+	if b, err := os.ReadFile(filepath.Join(r.work, localPathFile)); err == nil && string(b) != r.local {
+		return errors.New("the sync history is from another folder on this computer")
+	}
+	return nil // no local.txt: from before 2.8
+}
+
+// emptyHistory: the folder's last listings are there and hold nothing, on either side.
+func emptyHistory(work string) bool {
+	p1, p2, ok := findListings(work)
+	for _, p := range []string{p1, p2} {
+		if !ok {
+			return false
+		}
+		if st, err := os.Stat(p); err != nil || st.Size() > 1<<10 { // one header line
+			return false
+		}
+		l, err := readListingFile(p)
+		ok = err == nil && len(l) == 0
+	}
+	return ok
+}
+
 // pendingFor checks one folder: its last listings against both sides now.
 func (e *Engine) pendingFor(r folderRun) (pendingDeletions, error) {
+	if err := historyProblem(r); err != nil {
+		return pendingDeletions{}, err
+	}
 	p1, p2, ok := findListings(r.work)
 	if !ok {
 		return pendingDeletions{}, errors.New("no sync history to compare with")

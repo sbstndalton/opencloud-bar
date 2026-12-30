@@ -218,14 +218,44 @@ func (e *Engine) startRunLocked(manual bool, only map[string]bool) {
 		idle := e.idleLocked()
 		e.mu.Unlock()
 		if reason != "" {
-			for _, f := range folders {
-				e.setState(f, StSkipped, reason)
-			}
+			e.skipFolders(folders, reason, !timer)
 		}
 		if idle {
 			e.runsIdle()
 		}
 	})
+}
+
+// skipFolders: the server check kept this batch from starting. A warning or a running sync isn't
+// hidden behind "skipped", and a change live sync saw (live) stays noted, so it is tried again
+// after the usual gap instead of at the next safety check.
+func (e *Engine) skipFolders(folders []KeptFolder, reason string, live bool) {
+	e.mu.Lock()
+	var skipped []KeptFolder
+	l := e.live()
+	for _, f := range folders {
+		key := f.Key()
+		if s := e.status[key]; s != nil && s.State != StNeedsRepair && s.State != StBigDeletion && s.State != StSyncing {
+			skipped = append(skipped, f)
+		}
+		trig, changed := l.triggered[key]
+		if lf := l.folders[key]; live && changed && lf != nil && !e.isRunningLocked(key) {
+			delete(l.triggered, key)
+			now := l.now()
+			if !lf.pending {
+				lf.pending, lf.first = true, now
+			}
+			lf.local, lf.server = lf.local || trig == "local change", lf.server || trig == "server change"
+			lf.last, lf.lastLive = now, now
+			if s := e.status[key]; s != nil {
+				s.Pending = true
+			}
+		}
+	}
+	e.mu.Unlock()
+	for _, f := range skipped {
+		e.setState(f, StSkipped, reason)
+	}
 }
 
 // enqueueLocked adds a folder to the waiting list, or merges it with its waiting entry.
@@ -281,7 +311,14 @@ func (e *Engine) canStartLocked() bool {
 func (e *Engine) pickLocked() (workItem, bool) {
 	if !e.canStartLocked() {
 		if e.cfg.Paused || e.quitting || e.signedOut {
-			e.work = nil // they sync again after resuming (the timer, live sync's pending marks)
+			// The timer's folders sync again after resuming. What live sync or a new folder
+			// queued is kept: the timer alone might not come back to it for hours.
+			for _, it := range e.work {
+				if it.prio && !e.quitting {
+					e.queueLocked(it.key)
+				}
+			}
+			e.work = nil
 		}
 		return workItem{}, false
 	}
@@ -385,15 +422,23 @@ func (e *Engine) runItem(f KeptFolder, it workItem, state string) {
 // exclusive action runs, else the folders queued meanwhile start.
 func (e *Engine) runsIdle() {
 	if reloadRetrying.Load() {
-		if err := e.Reload(); err == nil {
+		switch err := e.Reload(); {
+		case errors.Is(err, errSyncRunning): // not idle after all: the next end applies it
+		case err == nil:
 			reloadRetrying.Store(false) // applied: the waiting folders may start
 			e.logLine("settings applied after the sync finished")
+		default: // Reload keeps the error for the status; nothing syncs until it is fixed
+			reloadRetrying.Store(false)
+			e.logLine("couldn't apply saved settings: %v", err)
 		}
 	}
 	e.mu.Lock()
 	if !e.idleLocked() {
 		e.mu.Unlock()
 		return
+	}
+	if e.message == stoppingText {
+		e.message = ""
 	}
 	e.batchN, e.batchDone = 0, 0
 	if len(e.exclQ) > 0 && !e.quitting {
@@ -456,9 +501,6 @@ func (e *Engine) exclEnd() {
 	e.mu.Unlock()
 	e.runsIdle()
 }
-
-// syncFinished: kept for callers that ended an activity of their own.
-func (e *Engine) syncFinished() { e.runsIdle() }
 
 // startQueuedLocked starts the queued folders (kept meanwhile, live sync), ahead of the
 // timer's, unless syncing is off or an exclusive action waits.

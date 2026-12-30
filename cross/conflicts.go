@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	pathpkg "path"
@@ -177,18 +176,20 @@ func keepConflictVersion(local, stateDir, stateName, rel string, list []Conflict
 	if _, err := os.Stat(loser); err != nil {
 		return fmt.Errorf("the conflict copy is gone (synced or removed meanwhile)")
 	}
+	// The current file is copied to the backups and then replaced in one step. Moving it away
+	// first would leave no file under its name if the second move failed (the copy is open in
+	// Word, say), and the next sync would delete it in OpenCloud.
 	if _, err := os.Stat(winner); err == nil {
-		dest := freePath(filepath.Join(localBackupDir(stateDir, stateName, backupStamp(now)), filepath.FromSlash(origRel)))
-		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-			return err
-		}
-		if err := moveFile(winner, dest); err != nil {
-			return fmt.Errorf("couldn't move the current version to the backups: %w", err)
+		if _, err := backupLocalCopy(winner, stateDir, stateName, origRel, now); err != nil {
+			return fmt.Errorf("couldn't copy the current version to the backups: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return os.Rename(loser, winner)
+	if err := os.Rename(loser, winner); err != nil {
+		return fmt.Errorf("couldn't replace the current version (is one of the two open?); nothing was changed: %w", err)
+	}
+	return nil
 }
 
 // freePath is p, or "name (2).ext", "name (3).ext"… if p exists: a backup never replaces
@@ -205,37 +206,6 @@ func freePath(p string) string {
 			return q
 		}
 	}
-}
-
-// moveFile renames, or copies and removes when the backups are on another disk.
-func moveFile(from, to string) error {
-	if err := os.Rename(from, to); err == nil {
-		return nil
-	}
-	in, err := os.Open(from)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	st, _ := in.Stat()
-	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		_ = os.Remove(to)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(to)
-		return err
-	}
-	in.Close()
-	if st != nil {
-		_ = os.Chtimes(to, st.ModTime(), st.ModTime())
-	}
-	return os.Remove(from)
 }
 
 // ConflictAction is the settings page's Keep This Version / Discard / Reveal for one copy.

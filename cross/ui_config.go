@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
-	"time"
 	"unicode"
 )
 
@@ -422,7 +421,7 @@ func (e *Engine) serveConfigPost(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{"saved": true, "restartRequired": restart}
 	if err := e.Reload(); err != nil {
-		if !e.Status().Syncing {
+		if !errors.Is(err, errSyncRunning) {
 			resp["error"] = "Saved, but couldn't apply: " + err.Error()
 			writeJSON(w, http.StatusConflict, resp)
 			return
@@ -434,31 +433,9 @@ func (e *Engine) serveConfigPost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, resp)
 }
 
+// reloadWhenIdle applies the saved settings when the running syncs end (runsIdle); no folder
+// starts before that.
 func (e *Engine) reloadWhenIdle() {
-	if !reloadRetrying.CompareAndSwap(false, true) {
-		return
-	}
-	go func() {
-		defer reloadRetrying.Store(false)
-		for i := 0; i < 2000; i++ { // about 3 hours, the longest a sync may run
-			time.Sleep(5 * time.Second)
-			if !reloadRetrying.Load() {
-				return // applied when the last run ended (runsIdle)
-			}
-			e.mu.Lock()
-			q := e.quitting
-			e.mu.Unlock()
-			if q {
-				return
-			}
-			if err := e.Reload(); err == nil {
-				e.logLine("settings applied after the sync finished")
-				e.notify()
-				return
-			} else if !e.Status().Syncing {
-				e.logLine("couldn't apply saved settings: %v", err)
-				return
-			}
-		}
-	}()
+	reloadRetrying.Store(true)
+	go e.runsIdle() // in case the last run ended just now
 }

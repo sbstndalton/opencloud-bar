@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -34,27 +36,45 @@ func interrupt(c *exec.Cmd) {
 	}
 }
 
-// isMounted reports whether target is a mount point, without touching the (possibly dead) mount.
 // prepareMountPoint creates the folder FUSE mounts over.
 func prepareMountPoint(target string) string {
 	_ = os.MkdirAll(target, 0o700)
 	return ""
 }
 
+// foreignMount: something that isn't rclone's (the user's own sshfs, a disk) is mounted at target.
+func foreignMount(target string) bool {
+	if runtime.GOOS != "linux" {
+		return false // the Go app runs on macOS for development only
+	}
+	kind := linuxMountType(target)
+	return kind != "" && kind != "fuse.rclone"
+}
+
+// linuxMountType is the kind of file system mounted at target, "" for none. It reads the
+// kernel's list, so a dead mount can't block it.
+func linuxMountType(target string) string {
+	target = filepath.Clean(target)
+	b, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return ""
+	}
+	kind := ""
+	for _, line := range strings.Split(string(b), "\n") {
+		// "36 35 98:0 /root /mount/point rw,noatime shared:1 - fuse.rclone source options"
+		mount, fs, ok := strings.Cut(line, " - ")
+		if f := strings.Fields(mount); ok && len(f) > 4 && unescapeMount(f[4]) == target {
+			kind, _, _ = strings.Cut(fs, " ") // the last one is on top
+		}
+	}
+	return kind
+}
+
+// isMounted reports whether target is a mount point, without touching the (possibly dead) mount.
 func isMounted(target string) bool {
 	target = filepath.Clean(target)
 	if runtime.GOOS == "linux" {
-		b, err := os.ReadFile("/proc/self/mountinfo")
-		if err != nil {
-			return false
-		}
-		for _, line := range strings.Split(string(b), "\n") {
-			f := strings.Fields(line)
-			if len(f) > 4 && unescapeMount(f[4]) == target {
-				return true
-			}
-		}
-		return false
+		return linuxMountType(target) != ""
 	}
 	out, err := exec.Command("/sbin/mount").Output()
 	if err != nil {
@@ -98,7 +118,6 @@ func forceUnmount(target string) {
 	}
 }
 
-// moveToTrash follows the freedesktop.org trash spec on Linux and uses ~/.Trash on macOS.
 // trashName says where moveToTrash puts things, for messages.
 func trashName() string { return "the trash" }
 
@@ -111,24 +130,65 @@ func moveToTrash(path string) error {
 			return nil
 		}
 	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
 	dataHome := os.Getenv("XDG_DATA_HOME")
 	if dataHome == "" {
 		dataHome = filepath.Join(home(), ".local", "share")
 	}
-	files, info := filepath.Join(dataHome, "Trash", "files"), filepath.Join(dataHome, "Trash", "info")
+	err = trashInto(filepath.Join(dataHome, "Trash"), abs, abs)
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	// On another disk: the trash at the top of that disk, with the path from there (the spec).
+	top := diskTop(abs)
+	rel, rerr := filepath.Rel(top, abs)
+	if rerr != nil {
+		return err
+	}
+	return trashInto(filepath.Join(top, fmt.Sprintf(".Trash-%d", os.Getuid())), abs, rel)
+}
+
+// trashInto moves abs into a trash folder; from is the original path its record gives, which
+// file managers use for Restore.
+func trashInto(trash, abs, from string) error {
+	files, info := filepath.Join(trash, "files"), filepath.Join(trash, "info")
 	if err := os.MkdirAll(files, 0o700); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(info, 0o700); err != nil {
 		return err
 	}
-	dest := uniquePath(filepath.Join(files, filepath.Base(path)))
-	abs, _ := filepath.Abs(path)
-	ti := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", abs, time.Now().Format("2006-01-02T15:04:05"))
-	if err := os.WriteFile(filepath.Join(info, filepath.Base(dest)+".trashinfo"), []byte(ti), 0o600); err != nil {
+	dest := uniquePath(filepath.Join(files, filepath.Base(abs)))
+	record := filepath.Join(info, filepath.Base(dest)+".trashinfo")
+	ti := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", (&url.URL{Path: from}).EscapedPath(), time.Now().Format("2006-01-02T15:04:05"))
+	if err := os.WriteFile(record, []byte(ti), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(path, dest)
+	if err := os.Rename(abs, dest); err != nil {
+		_ = os.Remove(record)
+		return err
+	}
+	return nil
+}
+
+// diskTop is the topmost folder of the disk p is on.
+func diskTop(p string) string {
+	dev := func(p string) (uint64, bool) {
+		var st syscall.Stat_t
+		err := syscall.Stat(p, &st)
+		return uint64(st.Dev), err == nil
+	}
+	want, ok := dev(filepath.Dir(p)) // not p: it can be a link
+	for d := filepath.Dir(p); ok; d = filepath.Dir(d) {
+		up := filepath.Dir(d)
+		if got, _ := dev(up); up == d || got != want {
+			return d
+		}
+	}
+	return filepath.Dir(p)
 }
 
 func uniquePath(p string) string {

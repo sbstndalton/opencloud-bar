@@ -812,7 +812,7 @@ function search(main, r) {
 // ---- Conflicts
 
 function trashWhere() {
-  return navigator.userAgent.includes("Windows") ? "the \"Removed by OpenCloud Bar\" folder in your user folder" : "the trash";
+  return navigator.userAgent.includes("Windows") ? "the \"Removed by OpenCloud Bar\" folder (in your user folder, or on the drive it was on)" : "the trash";
 }
 
 function conflicts(main) {

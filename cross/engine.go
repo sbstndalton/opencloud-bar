@@ -110,7 +110,7 @@ type Engine struct {
 	remountPending bool
 	remountRetryAt time.Time
 
-	cmds          map[*exec.Cmd]bool // running sync, listing and other engine commands
+	cmds          map[*exec.Cmd]*child // running sync, listing and other engine commands
 	workers       sync.WaitGroup
 	lastSuccessMu sync.Mutex
 	nextSyncAt    time.Time
@@ -174,8 +174,10 @@ type Engine struct {
 const (
 	syncIdleTimeout = 30 * time.Minute
 	syncHardTimeout = 12 * time.Hour
-	commandGrace    = time.Minute
-	shutdownGrace   = 2 * time.Minute
+	// After an interrupt rclone gives bisync 30 s to wrap up, cancels, then waits up to 60 s for
+	// it to save its state (cmd/bisync/operations.go): killing it sooner would lose the history.
+	commandGrace  = 95 * time.Second
+	shutdownGrace = 2 * time.Minute
 )
 
 func NewEngine() *Engine {
@@ -183,7 +185,7 @@ func NewEngine() *Engine {
 	e := &Engine{cfg: cfg, cfgErr: err, status: map[string]*FolderStatus{},
 		mountWanted: cfg.Mounting(), mountBackoff: 5 * time.Second, changed: make(chan struct{}, 1),
 		rcUser: "ocb-" + randomToken()[:12], rcPass: randomToken(), updates: newUpdater(),
-		cmds: map[*exec.Cmd]bool{}, running: map[string]workItem{}, runTimes: map[string]runTimes{}, active: map[string]*activeRun{}}
+		cmds: map[*exec.Cmd]*child{}, running: map[string]workItem{}, runTimes: map[string]runTimes{}, active: map[string]*activeRun{}}
 	e.signedOut = cfg.OIDC() && cfg.Configured() && !haveCredentials(cfg)
 	e.quotaID = quotaIdentity(cfg)
 	e.snID = e.quotaID
@@ -310,7 +312,13 @@ func (e *Engine) refreshStatusLocked() {
 	var saved map[string]time.Time
 	for _, f := range e.cfg.Kept {
 		keep[f.Key()] = true
-		if e.status[f.Key()] == nil {
+		if s := e.status[f.Key()]; s != nil {
+			// The local folder or the space's name can have changed in the settings.
+			s.Local = e.cfg.Local(f)
+			if f.Space != nil {
+				s.Space = f.Space.Name
+			}
+		} else {
 			s := &FolderStatus{Path: f.Key(), Name: f.DisplayName(), State: StIdle, Local: e.cfg.Local(f)}
 			if f.Space != nil {
 				s.Space = f.Space.Name
@@ -410,6 +418,9 @@ func (e *Engine) tick() {
 	}
 	if !e.timerOn && !e.exclOn && len(e.exclQ) == 0 && !e.cfg.Paused && up && len(e.cfg.Kept) > 0 && time.Now().After(e.nextSyncAt) {
 		e.startSyncAllLocked(false)
+	}
+	if up {
+		e.startQueuedLocked() // what waited out a pause or a sign-out
 	}
 }
 
@@ -563,11 +574,17 @@ func (e *Engine) startMountLocked() {
 			e.mountRetryAt = time.Now().Add(30 * time.Second)
 			return
 		}
+		if foreignMount(target) {
+			// The location may be any folder: never unmount someone else's disk.
+			e.message = foreignMountPrefix + target + "; choose another drive location in Settings ▸ Drive"
+			e.mountRetryAt = time.Now().Add(time.Minute)
+			return
+		}
 		go forceUnmount(target)
 		e.mountRetryAt = time.Now().Add(10 * time.Second)
 		return
 	}
-	if strings.HasPrefix(e.message, "Drive letter ") || strings.HasPrefix(e.message, "The drive needs WinFsp") {
+	if strings.HasPrefix(e.message, foreignMountPrefix) || strings.HasPrefix(e.message, "Drive letter ") || strings.HasPrefix(e.message, "The drive needs WinFsp") {
 		e.message = ""
 	}
 	if p := prepareMountPoint(target); p != "" {
@@ -623,7 +640,7 @@ func (e *Engine) startMountLocked() {
 			e.logLine("drive ejected from the menu")
 			return
 		}
-		still := isMounted(target)
+		still := isMounted(target) && !foreignMount(target)
 		if !still && code == 0 {
 			e.mountWanted = false
 			e.mountBackoff = 5 * time.Second
@@ -643,6 +660,8 @@ func (e *Engine) startMountLocked() {
 		}
 	}()
 }
+
+const foreignMountPrefix = "Something else is mounted at "
 
 const driveBusyText = "The drive is in use, so the new drive settings apply once it can restart (close files on the drive)"
 
@@ -1057,7 +1076,12 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 	e.setState(f, StSyncing, "")
 	marker := cfg.statePath(f, ".initialised")
 	initialised := exists(marker)
-	first := !initialised || mode == modeRepair
+	work := cfg.workPath(f)
+	// A folder that was empty on both sides at its last sync has an empty history, which bisync
+	// refuses for good ("empty prior Path1 listing"). Nothing was there, so no deletion can be
+	// waiting: it merges as on its first sync.
+	emptyBefore := initialised && mode == modeNormal && emptyHistory(work)
+	first := !initialised || mode == modeRepair || emptyBefore
 	local := cfg.Local(f)
 
 	if mode == modeNormal {
@@ -1098,7 +1122,6 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		e.setState(f, StFailed, missingLocalText(f.DisplayName()))
 		return stillParked()
 	}
-	work := cfg.workPath(f)
 	serverFile := filepath.Join(work, "server.txt")
 	if initialised && mode != modeRepair {
 		if b, err := os.ReadFile(serverFile); err == nil && string(b) != cfg.ServerIdentityFor(f) {
@@ -1171,6 +1194,8 @@ func (e *Engine) syncFolder(f KeptFolder, mode syncMode) (ok bool) {
 		kind := "merge (first sync)"
 		if mode == modeRepair {
 			kind = "merge (repair)"
+		} else if emptyBefore {
+			kind = kindEmptyBefore
 		}
 		ok, _ := e.merge(r, kind, "")
 		return ok
@@ -1263,10 +1288,20 @@ func (e *Engine) filtersUpgradeMerge(r folderRun) bool {
 	return ok
 }
 
-// filtersText puts the reserved backup rule before user rules, which are first-match.
+// filtersText puts the reserved backup rule before user rules, which are first-match. A "!"
+// line clears every rule before it, so the rule goes again right after the last one (the Mac
+// app writes the same).
 func filtersText(cfg Config, f KeptFolder) string {
-	lines := append(append([]string{backupFilter}, f.ExtraFilters...), cfg.CommonFilters...)
-	return strings.Join(lines, "\n") + "\n"
+	user := append(append([]string{}, f.ExtraFilters...), cfg.CommonFilters...)
+	lines := []string{backupFilter}
+	for i := len(user) - 1; i >= 0; i-- {
+		if strings.TrimSpace(user[i]) == "!" {
+			lines = append(lines, user[:i+1]...)
+			lines, user = append(lines, backupFilter), user[i+1:]
+			break
+		}
+	}
+	return strings.Join(append(lines, user...), "\n") + "\n"
 }
 
 func orText(s, alt string) string {
@@ -1322,6 +1357,11 @@ func backupArgs(cfg Config, f KeptFolder, stamp string) []string {
 		"--backup-dir2", remoteBackupDir(cfg.RemoteFor(f), f.StateName, stamp)} // the folder's own space
 }
 
+// syncMaxLock: after a crash or a power cut bisync refuses to run until its old lock expires.
+// Two minutes is the least it takes (it renews the lock every minute while it runs); the app
+// never runs the same folder twice, so nothing needs a longer one.
+const syncMaxLock = "2m"
+
 // bisync runs one rclone bisync for the folder with the common flags plus extra.
 func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, error) {
 	// INFO: bisync then says what it copies and deletes, for Recent Changes (changes.go), and
@@ -1330,7 +1370,7 @@ func (e *Engine) bisync(r folderRun, kind string, extra ...string) (string, erro
 	args := []string{"bisync", r.local, r.cfg.RemoteFor(r.f) + r.f.Path,
 		"--workdir", r.work, "--filters-file", r.filters,
 		"--create-empty-src-dirs", "--compare", "size,modtime",
-		"--resilient", "--recover", "--max-lock", "10m", "--max-delete", "25", "--color", "NEVER",
+		"--resilient", "--recover", "--max-lock", syncMaxLock, "--max-delete", "25", "--color", "NEVER",
 		"--conflict-resolve", "newer", "--conflict-loser", "num",
 		"--transfers", strconv.Itoa(r.cfg.syncTransfers()), "--checkers", strconv.Itoa(r.cfg.syncCheckers()), "--log-level", level,
 		"--stats", "2s", "--stats-log-level", "NOTICE", // progress for the menu (activity.go)
@@ -1390,6 +1430,7 @@ func (e *Engine) syncSucceeded(r folderRun) {
 	_ = os.Remove(r.cfg.statePath(r.f, ".drift-parked"))
 	_ = os.Remove(r.cfg.statePath(r.f, ".filters-upgraded"))
 	_ = os.WriteFile(r.serverFile, []byte(r.cfg.ServerIdentityFor(r.f)), 0o600)
+	_ = os.WriteFile(filepath.Join(r.work, localPathFile), []byte(r.local), 0o600)
 	e.updateConflicts(r.cfg, r.f)
 	e.setState(r.f, StOK, "")
 }
@@ -1415,6 +1456,8 @@ func (e *Engine) syncFailed(r folderRun, res bisyncResult, out string) {
 		} else {
 			e.setState(f, StSkipped, "interrupted; continues with the next sync")
 		}
+	case outcomeLocked:
+		e.setState(f, StSkipped, "the last sync was cut off; it continues in a few minutes")
 	case outcomeBigChange:
 		// An emptied copy isn't a deletion the user made: never offer to apply it to the other side.
 		if res.side != "Path2" && localMissingOrEmpty(r.local) {
@@ -1513,6 +1556,47 @@ func bigDeletionSide(side string) string {
 	return ""
 }
 
+// child is a running engine command.
+type child struct {
+	sync        bool // a bisync (Stop Current Sync stops these)
+	interrupted bool
+}
+
+// interruptLocked asks a child to stop, once: rclone takes a second interrupt as "stop now" and
+// skips saving bisync's state. The caller holds e.mu.
+func (e *Engine) interruptLocked(cmd *exec.Cmd) {
+	if c := e.cmds[cmd]; c != nil && !c.interrupted {
+		c.interrupted = true
+		interrupt(cmd)
+	}
+}
+
+// StopSync stops the running syncs (the menu's Stop Current Sync): each finishes its current
+// file and saves its state, and the folder's next sync carries on from there. Folders waiting
+// to sync wait for the next interval or change. False: nothing was syncing.
+func (e *Engine) StopSync() bool {
+	e.mu.Lock()
+	n := 0
+	for cmd, c := range e.cmds {
+		if c.sync {
+			e.interruptLocked(cmd)
+			n++
+		}
+	}
+	if n > 0 {
+		e.work, e.queued = nil, nil
+		e.message = stoppingText
+	}
+	e.mu.Unlock()
+	if n > 0 {
+		e.logLine("stopping %d running sync(s) from the menu", n)
+		e.notify()
+	}
+	return n > 0
+}
+
+const stoppingText = "Stopping the sync…"
+
 // startCommand registers the child before releasing the lock so shutdown can't miss it.
 func (e *Engine) startCommand(cmd *exec.Cmd) (<-chan error, error) {
 	e.mu.Lock()
@@ -1524,9 +1608,9 @@ func (e *Engine) startCommand(cmd *exec.Cmd) (<-chan error, error) {
 		return nil, err
 	}
 	if e.cmds == nil {
-		e.cmds = make(map[*exec.Cmd]bool)
+		e.cmds = make(map[*exec.Cmd]*child)
 	}
-	e.cmds[cmd] = true
+	e.cmds[cmd] = &child{}
 	e.workers.Add(1)
 	done := make(chan error, 1)
 	go func() {
@@ -1569,6 +1653,13 @@ func (e *Engine) runCommand(cfg Config, timeout, idle time.Duration, progress <-
 	if err != nil {
 		return "", err
 	}
+	if idle > 0 {
+		e.mu.Lock()
+		if c := e.cmds[cmd]; c != nil {
+			c.sync = true
+		}
+		e.mu.Unlock()
+	}
 	hard := time.NewTimer(timeout)
 	defer hard.Stop()
 	var inactivity *time.Timer
@@ -1591,7 +1682,9 @@ wait:
 			break wait
 		}
 	}
-	interrupt(cmd) // bisync can finish the current file and save its state
+	e.mu.Lock()
+	e.interruptLocked(cmd) // bisync can finish the current file and save its state
+	e.mu.Unlock()
 	select {
 	case <-done:
 	case <-time.After(commandGrace):
@@ -1659,18 +1752,44 @@ func (e *Engine) RepairKeeping(path string, keepDeleted bool) (queued bool, err 
 			e.reportAction(noLonger(cur.DisplayName()))
 			return
 		}
-		_ = os.Remove(e.stateFile(cur, ".needs-repair"))
-		// A repair the user chose also resets the daily automatic-merge allowance.
-		_ = os.Remove(e.stateFile(cur, ".auto-merge"))
-		_ = os.Remove(e.stateFile(cur, ".drift-parked"))
+		// The folder stays marked until the merge is done (syncSucceeded clears the mark). If the
+		// repair can't finish (no connection, a quit, a crash), a plain sync must not carry on:
+		// it could merge on its own and bring back what the user chose to keep deleted.
+		if !exists(e.stateFile(cur, ".needs-repair")) {
+			_ = os.WriteFile(e.stateFile(cur, ".needs-repair"), []byte("choose Repair"), 0o600)
+		}
 		e.mu.Lock()
 		if e.repairKeep == nil {
 			e.repairKeep = map[string]bool{}
 		}
 		e.repairKeep[key] = keepDeleted
 		e.mu.Unlock()
-		e.syncFolder(cur, modeRepair)
+		if e.syncFolder(cur, modeRepair) {
+			// A repair the user chose also resets the daily automatic-merge allowance.
+			_ = os.Remove(e.stateFile(cur, ".auto-merge"))
+			return
+		}
+		e.repairUnfinished(cur)
 	})
+}
+
+// repairUnfinished: a Repair didn't finish. The folder waits for Repair again, and the message
+// says why it stopped.
+func (e *Engine) repairUnfinished(f KeptFolder) {
+	e.mu.Lock()
+	why := ""
+	if s := e.status[f.Key()]; s != nil && s.State != StNeedsRepair {
+		why = s.Detail
+	}
+	delete(e.repairKeep, f.Key()) // the choice was for this try
+	e.mu.Unlock()
+	if r := readReason(e.stateFile(f, ".needs-repair")); r != "" {
+		e.setState(f, StNeedsRepair, r)
+	}
+	if why != "" {
+		why = strings.TrimSuffix(strings.TrimSuffix(why, "; will retry"), "; continues with the next sync")
+		e.reportAction(fmt.Sprintf("Couldn't finish repairing “%s” (%s); choose Repair again", f.DisplayName(), why))
+	}
 }
 
 // bigDeletionDetail is the blocked-deletion detail the user sees ("on this computer", "in
@@ -1984,7 +2103,16 @@ func (e *Engine) Unkeep(path string, result func(error)) (queued bool, err error
 	})
 }
 
+// errSyncRunning: Reload waits for the running syncs; reloadWhenIdle applies the settings then.
+var errSyncRunning = errors.New("a sync is running; reload when it finishes")
+
 func (e *Engine) Reload() error {
+	e.mu.Lock()
+	busy := e.syncing
+	e.mu.Unlock()
+	if busy {
+		return errSyncRunning
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		e.mu.Lock()
@@ -2000,7 +2128,7 @@ func (e *Engine) Reload() error {
 	}
 	if e.syncing {
 		e.mu.Unlock()
-		return fmt.Errorf("a sync is running; reload when it finishes")
+		return errSyncRunning
 	}
 	reconnect := cfg.SSHHost != e.cfg.SSHHost || cfg.LocalPort != e.cfg.LocalPort || cfg.ServerPort != e.cfg.ServerPort ||
 		cfg.DavPath != e.cfg.DavPath || cfg.RcloneRemote != e.cfg.RcloneRemote || cfg.MountPoint != e.cfg.MountPoint ||
@@ -2084,14 +2212,12 @@ func (e *Engine) shutdown(grace time.Duration) {
 	var cs []*exec.Cmd
 	for c := range e.cmds {
 		cs = append(cs, c)
+		e.interruptLocked(c)
 	}
 	e.work, e.queued, e.exclQ = nil, nil, nil
 	m, md, t, td := e.mount, e.mountDone, e.tunnel, e.tunnelDone
 	e.mu.Unlock()
 
-	for _, c := range cs {
-		interrupt(c)
-	}
 	done := make(chan struct{})
 	go func() {
 		e.workers.Wait()
@@ -2175,10 +2301,14 @@ func (e *Engine) Status() Status {
 		st.Summary = activity
 	case len(problems) > 0:
 		st.Summary = attentionSummary(problems)
-	case st.Paused && !oldest.IsZero():
-		st.Summary = "Paused · synced " + ago(oldest)
 	case st.Paused:
 		st.Summary = "Paused"
+		if end := cfg.pauseEnd(); st.PausedUntil != "" {
+			st.Summary += " until " + pauseClock(end, time.Now())
+		}
+		if !oldest.IsZero() {
+			st.Summary += " · synced " + ago(oldest)
+		}
 	case len(cfg.Kept) > 0 && all:
 		st.Summary = "Up to date · synced " + ago(oldest)
 	case !st.TunnelUp:
